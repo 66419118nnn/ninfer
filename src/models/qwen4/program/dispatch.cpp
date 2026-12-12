@@ -78,6 +78,10 @@ void RankProgramImpl::advance_compute() {
             }
             if (f.phase == ComputePhase::Prepare) return;
             break;
+        case ComputePhase::AwaitProposal:
+            resume_narrowed_dflash();
+            if (f.phase == ComputePhase::AwaitProposal) return;
+            break;
         case ComputePhase::Prefix:
             if (f.graph ? f.graph->advance_until(*f.graph->hook_layer()) != TargetProgress::Complete
                         : !advance_layers(parameters.profile->config.text.sp_start_layer()))
@@ -110,7 +114,8 @@ void RankProgramImpl::advance_compute() {
                 if (!advance_layers(parameters.text.layers.size())) return;
                 Tensor logits;
                 const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-                if (f.verify || (forward && forward->sample == SampleKind::NextToken))
+                if (f.verify || f.bypassed_speculative ||
+                    (forward && forward->sample == SampleKind::NextToken))
                     logits = packed_tensor(*resources.buffers().logits,
                                            {dimension(parameters.profile->local.vocabulary),
                                             static_cast<int>(f.tokens),
@@ -188,8 +193,9 @@ void RankProgramImpl::finish_result() {
     result.rows.resize(f.rows.size());
     const auto& buffers      = resources.buffers();
     const auto* ids          = static_cast<const TokenId*>(resources.egress().data);
-    const auto* forward      = std::get_if<ForwardWork>(&f.request.work.operation);
-    const bool sampled       = f.verify || (forward && forward->sample != SampleKind::None);
+    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+    const bool sampled =
+        f.verify || f.bypassed_speculative || (forward && forward->sample != SampleKind::None);
     const auto probabilities = [&](const TensorRegion& region) {
         return static_cast<const float*>(
             resources.egress()
@@ -197,7 +203,8 @@ void RankProgramImpl::finish_result() {
                 .data);
     };
     const auto* top1 =
-        forward && forward->sample == SampleKind::NextToken && buffers.top1_probabilities
+        (f.bypassed_speculative || (forward && forward->sample == SampleKind::NextToken)) &&
+                buffers.top1_probabilities
             ? probabilities(*buffers.top1_probabilities)
             : nullptr;
     const auto* confidence     = f.verify ? probabilities(*buffers.draft_confidences) : nullptr;
@@ -213,7 +220,7 @@ void RankProgramImpl::finish_result() {
     }
     for (std::size_t b = 0; b < f.rows.size(); ++b) {
         auto& row     = result.rows[b];
-        row.processed = f.verify ? 0 : f.rows[b].ids.size();
+        row.processed = f.verify || f.bypassed_speculative ? 0 : f.rows[b].ids.size();
         row.drafts    = f.verify ? f.verify->extents[b] : 0;
         if (top1) row.target_top1_probability = top1[b];
         for (std::uint32_t step = 0; step < row.drafts; ++step) {
@@ -246,7 +253,8 @@ void RankProgramImpl::finish_result() {
 
     gpu_timer.observe_result(f.gpu);
     if (ExecutionTypes::describe_work(f.request.work).kind == ExecutionKind::Decode)
-        gpu_timer.observe_decode(f.gpu, f.verify.has_value());
+        gpu_timer.observe_decode(f.gpu, f.verify.has_value() || f.bypassed_speculative);
+    result.executed = f.narrowed;
     events.emplace_back(runtime::ResultReady<ExecutionTypes>{f.request.ticket, Result(result)});
     if (resources.compute_actions->occupied()) resources.compute_actions->finish();
     f.phase = ComputePhase::PendingCommit;
@@ -259,7 +267,8 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
     auto& f = *compute;
     gpu_timer.resolve();
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-    if (shape.draft_tokens && (f.verify || (forward && forward->kind == ForwardKind::Ordinary))) {
+    if (shape.draft_tokens &&
+        (f.verify || f.bypassed_speculative || (forward && forward->kind == ForwardKind::Ordinary))) {
         if (parameters.draft)
             commit_dflash(commit);
         else

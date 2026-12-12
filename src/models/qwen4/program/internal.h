@@ -34,6 +34,7 @@ struct VerifyRound {
 
 enum class ComputePhase : std::uint8_t {
     Prepare,
+    AwaitProposal,
     AwaitPle,
     Prefix,
     Suffix,
@@ -61,6 +62,9 @@ struct ComputeFrame {
     PhysicalBatchShape physical;
     std::optional<ple::Ticket> ple;
     std::optional<VerifyRound> verify;
+    std::optional<speculative::NarrowedTargetPlan> narrowed;
+    std::vector<WorkRow> narrowed_ple_rows;
+    bool bypassed_speculative = false;
     std::optional<PackedPrefill> packed;
     std::unique_ptr<execution::TextRun> run;
     models::TargetGraphBody* graph = nullptr;
@@ -116,6 +120,8 @@ public:
     void prepare_forward();
     void prepare_mtp();
     void prepare_dflash();
+    void narrow_dflash_target();
+    void resume_narrowed_dflash();
     [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
     void dflash_forward(int batch, ops::ContextBucket, int steps,
                         const execution::DraftSubmit& = {});
@@ -197,6 +203,7 @@ public:
     PleDriver ple_driver;
     CudaCompletionEvent draft_copied;
     PinnedHostBuffer draft_output;
+    PinnedHostBuffer narrow_confidences;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     std::unique_ptr<GraphInputs> graph_inputs;

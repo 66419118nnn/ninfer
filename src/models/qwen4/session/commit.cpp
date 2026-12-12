@@ -18,6 +18,42 @@ void SessionImpl::finish_result(ComputeResult result) {
     if (result.rows.size() != tx.members.size())
         throw std::logic_error("Qwen4 result changed its membership");
     tx.result.emplace(std::move(result));
+    if (tx.round && tx.result->executed) {
+        const auto& initial          = *tx.round;
+        const auto& [route, extents] = *tx.result->executed;
+        const auto batch             = tx.members.size();
+        if (extents.size() != batch || route.shape != initial.route().shape ||
+            route.width > initial.route().width ||
+            route.graph_entry.has_value() != initial.route().graph_entry.has_value())
+            throw std::logic_error("executed Qwen4 target route exceeds its frozen route");
+        if (route.graph_entry) {
+            const auto prepared = plan.decode_routes->at(route.shape);
+            if (std::ranges::find(prepared, route) == prepared.end())
+                throw std::logic_error("executed Qwen4 target used an unavailable graph");
+        }
+        std::vector<speculative::RoundMember> members;
+        std::vector<std::uint32_t> frontiers;
+        members.reserve(batch);
+        frontiers.reserve(batch);
+        for (std::size_t b = 0; b < batch; ++b) {
+            const auto limit = initial.verify_drafts()[b];
+            if (extents[b] > limit)
+                throw std::logic_error("executed Qwen4 target extent exceeds its frozen extent");
+            members.push_back({initial.slots()[b].owner, limit, limit});
+            frontiers.push_back(tx.rows[b].main_frontier);
+        }
+        if (route != initial.route() || !std::ranges::equal(extents, initial.verify_drafts())) {
+            auto target = speculative::DecodeRoundPlan::freeze(
+                shape.speculative, shape.draft_tokens, 1, members, route, extents);
+            tx.observed_result.work.speculative =
+                std::make_shared<const SpeculativeExecutionGeometry>(
+                    target.geometry(plan.decode_path));
+            tx.observed_result.work.scheduled_positions = target.valid_target_tokens();
+            if (tx.cost_query)
+                tx.cost_query = speculative::CostQuery::from_split_plan(
+                    shape.speculative, initial, target, frontiers, shape.max_context);
+        }
+    }
     const bool prefill = tx.kind == Kind::Prefill;
     PrefillProgress progress;
     if (prefill) progress.rows.reserve(tx.members.size());
@@ -157,9 +193,12 @@ void SessionImpl::retire_compute(const runtime::DeviceRetired& event) {
         tx.completion->mark_completed();
         tx.completion->publish();
     }
+    auto observed = event.execution;
+    if (tx.kind == Kind::Speculative && tx.result && tx.result->executed)
+        observed.work = tx.observed_result.work;
     if (tx.kind != Kind::Score)
-        events.push_back({tx.ticket, tx.members,
-                          runtime::ExecutionComplete{event.execution, tx.members.size()}});
+        events.push_back(
+            {tx.ticket, tx.members, runtime::ExecutionComplete{observed, tx.members.size()}});
     if (tx.cost_query && tx.record_online_cost && !tx.discarded &&
         std::ranges::none_of(tx.decisions, [](const auto& d) { return d.cancelled || d.failed; }))
         cost_model.observe_retired_step(*tx.cost_query,
@@ -271,7 +310,9 @@ CommitResult Session::commit(PendingBatch&& batch,
                                      ? &s.speculative_state
                                      : nullptr;
             const auto proposed =
-                output.drafts && p.shape.speculative == SpeculativeBackend::DFlash2
+                tx.result->executed && tx.round
+                    ? tx.round->verify_drafts()[b]
+                : output.drafts && p.shape.speculative == SpeculativeBackend::DFlash2
                     ? tx.round->route().head_columns
                     : output.drafts;
             speculative::record_speculative_commit(

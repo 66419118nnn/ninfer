@@ -147,9 +147,12 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     if (out.persistent.buffers.speculative && handoff)
         out.pinned_ple_handoff_bytes =
             2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
-    if (out.persistent.buffers.speculative && !handoff)
+    if (out.persistent.buffers.speculative && (!handoff || out.shape.narrow_dflash_targets))
         out.pinned_draft_bytes =
             (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
+    if (out.shape.narrow_dflash_targets)
+        out.pinned_narrow_confidence_bytes =
+            o.speculative.draft_tokens * o.max_concurrency * sizeof(float);
     if (out.persistent.buffers.sampled_ids) {
         out.pinned_sampling_bytes = out.persistent.buffers.grammar_masks->region.bytes;
         const auto& buffers       = out.persistent.buffers;
@@ -166,7 +169,7 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
 
 bool narrow_dflash_targets(const EngineOptions& o) noexcept {
     return o.use_cuda_graph && o.speculative.backend == SpeculativeBackend::DFlash2 &&
-           o.speculative.draft_tokens >= 4 &&
+           o.speculative.draft_tokens >= 2 &&
            o.speculative.length_policy == SpeculativeLengthPolicy::Adaptive;
 }
 
@@ -216,10 +219,11 @@ std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
 std::size_t ExecutionPlan::host_reservation_bytes() const {
     const auto expert =
         moe ? moe->description().bridge_pinned_bytes + moe->description().cpu_workspace_bytes : 0;
-    return host_context_bytes + pinned_draft_bytes + ple_prepare_bytes +
-           ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes + pinned_io_bytes +
-           pinned_output_bytes + pinned_sampling_bytes + pinned_ple_handoff_bytes +
-           pinned_context_bytes() + pinned_aux_bytes() + pinned_context_counts_bytes() + expert +
+    return host_context_bytes + pinned_draft_bytes + pinned_narrow_confidence_bytes +
+           ple_prepare_bytes + ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes +
+           pinned_io_bytes + pinned_output_bytes + pinned_sampling_bytes +
+           pinned_ple_handoff_bytes + pinned_context_bytes() + pinned_aux_bytes() +
+           pinned_context_counts_bytes() + expert +
            (workspace.vision ? workspace.vision->encoder.host_staging_bytes : 0);
 }
 
@@ -288,8 +292,10 @@ std::optional<ExecutionPlan> plan_execution(
         if (required > available) return {};
         auto geometries = moe::decode_geometries(*out.batches, o.speculative.draft_tokens + 1);
         if (out.shape.narrow_dflash_targets)
-            for (auto rows : out.batches->graph_rows())
-                geometries.push_back(moe::decode_geometry(*out.batches, rows, 4));
+            for (const auto width : narrow_dflash_widths(o.speculative.draft_tokens))
+                if (width < o.speculative.draft_tokens + 1)
+                    for (auto rows : out.batches->graph_rows())
+                        geometries.push_back(moe::decode_geometry(*out.batches, rows, width));
         out.moe =
             prototype->resolve(available - required, out.persistent.buffers.batch.max_positions,
                                geometries, o.moe.cpu_workers);

@@ -2,6 +2,7 @@
 
 #include "models/common/token_input.h"
 #include "models/common/batch.h"
+#include "models/common/speculative/controller.h"
 #include "models/common/speculative/round_plan.h"
 
 #include "models/common/context/contract.h"
@@ -73,11 +74,26 @@ struct ForwardWork {
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
 };
 
+struct SplitProposalNarrowingInput {
+    struct Row {
+        speculative::RoundMember member;
+        std::uint32_t frontier = 0;
+        speculative::SequenceSpeculativeState state;
+    };
+
+    speculative::SpeculativeCostModel cost;
+    std::vector<Row> rows;
+    std::shared_ptr<const speculative::DecodeRoundPlan> initial_plan;
+    ExecutionPath path        = ExecutionPath::Eager;
+    std::uint32_t max_context = 0;
+};
+
 struct SpeculativeWork {
     std::vector<WorkRow> rows;
     std::vector<std::uint32_t> draft_extents;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    std::optional<SplitProposalNarrowingInput> narrowing;
 };
 
 struct ResidencyBinding {
@@ -115,6 +131,7 @@ struct RowResult {
 
 struct ComputeResult {
     std::vector<RowResult> rows;
+    std::optional<speculative::NarrowedTargetPlan> executed;
 };
 
 struct ContextResult {
@@ -151,6 +168,7 @@ struct ExecutionTypes {
 
 // Value-level execution requirements shared by the coordinator and rank. Residency ownership,
 // physical ranges and current device stages are checked by RankProgram.
+[[nodiscard]] std::vector<std::uint32_t> narrow_dflash_widths(std::uint32_t draft_tokens);
 [[nodiscard]] std::shared_ptr<const speculative::DecodeGraphRoutes>
 make_decode_routes(const ExecutionShape&, const BatchExecutionPlan&);
 

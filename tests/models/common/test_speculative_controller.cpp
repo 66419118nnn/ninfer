@@ -577,6 +577,51 @@ void narrow_split_proposal() {
     const auto zero = narrow(changed);
     require(zero.target_route.width == 1 && zero.verify_drafts == Extents{0, 0},
             "split proposal failed to bypass target verification when all rows stopped");
+
+    // Resident Graph DFlash2 uses calibrated bucket-boundary causal stopping: full bucket
+    // utilization without peeking past the boundary decision position.
+    const std::array graph_widths{2U, 4U, 8U, 12U};
+    const Rounds resident({Backend::DFlash2, 11, 1, 256, 8, 0}, 1, graph_widths);
+    SpeculativeCostModel resident_model(resident.config);
+    const std::array frontiers{64U};
+    std::vector<TimedCostAnchor> anchors;
+    const std::array<std::pair<unsigned, double>, 5> width_ms{
+        {{0, 3.30}, {1, 3.35}, {3, 3.55}, {7, 4.20}, {11, 5.00}}};
+    for (const auto [depth, target_ms] : width_ms) {
+        const auto plan = resident.plan({depth}, ExecutionPath::Graph);
+        anchors.push_back({CostQuery::from_plan(Backend::DFlash2, plan, frontiers, 8192),
+                           (depth ? 1.05 : 0.0) + target_ms});
+    }
+    resident_model.fit(anchors);
+    const auto resident_rows    = resident.inputs(1);
+    const auto resident_initial = resident.plan({11}, ExecutionPath::Graph);
+    const auto narrow_resident  = [&](const auto& confidences) {
+        return narrow_after_proposal(Backend::DFlash2, 11, 1, ExecutionPath::Graph,
+                                     &resident.routes, resident_model, resident_initial,
+                                     resident_rows, confidences, 11, 8192);
+    };
+    const std::array<float, 11> mid_prose{
+        0.55f, 0.55f, 0.20f, 0.01f, nan, nan, nan, nan, nan, nan, nan};
+    const auto r_mid = narrow_resident(mid_prose);
+    require(r_mid.target_route.width == 4 && r_mid.verify_drafts == Extents{3},
+            "resident DFlash2 did not fill the paid width-4 bucket causally");
+    auto r_mid_mutated = mid_prose;
+    r_mid_mutated[4]   = 0.99f;
+    r_mid_mutated[7]   = 0.99f;
+    const auto r_mid2  = narrow_resident(r_mid_mutated);
+    require(r_mid2.target_route == r_mid.target_route &&
+                r_mid2.verify_drafts == r_mid.verify_drafts,
+            "resident DFlash2 inspected confidence past its causal bucket boundary");
+    const std::array<float, 11> easy_burst{
+        0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, 0.95f, nan, nan, nan};
+    const auto r_easy = narrow_resident(easy_burst);
+    require(r_easy.target_route.width == 12 && r_easy.verify_drafts == Extents{11},
+            "resident DFlash2 failed to upgrade to width 12 on high-confidence burst");
+    const std::array<float, 11> hard_step{
+        0.25f, 0.01f, nan, nan, nan, nan, nan, nan, nan, nan, nan};
+    const auto r_hard = narrow_resident(hard_step);
+    require(r_hard.target_route.width == 2 && r_hard.verify_drafts == Extents{1},
+            "resident DFlash2 failed to narrow to width 2 on low-confidence draft 1");
 }
 
 void overconfident_rejection() {

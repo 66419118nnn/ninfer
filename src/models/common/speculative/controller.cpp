@@ -665,20 +665,76 @@ narrow_after_proposal(SpeculativeBackend backend, std::uint32_t max_drafts,
         std::vector<std::uint32_t> extents;
         members.reserve(rows.size());
         extents.reserve(rows.size());
+        const bool resident_graph = path == ExecutionPath::Graph && routes != nullptr;
+        const auto prepared       = resident_graph ? routes->at(initial.shape)
+                                                   : std::span<const RoundRoute>{};
         for (std::size_t i = 0; i < rows.size(); ++i) {
             const auto& row = rows[i];
             members.push_back(row.member);
             const auto limit = std::min(row.member.granted_limit, initial_plan.verify_drafts()[i]);
             std::array<float, kMaxSpeculativeDrafts> history;
             (row.state ? *row.state : fresh).predict_conditional_survival(backend, limit, history);
-            double survival = 1.0;
-            std::uint32_t j = 0;
-            for (; j < limit; ++j) {
-                survival *= blend_live_confidence(
-                    history[j], live_draft_confidences[i * confidence_stride + j]);
-                if (survival < 0.12f) break;
+            if (!resident_graph || !limit) {
+                double survival = 1.0;
+                std::uint32_t j = 0;
+                for (; j < limit; ++j) {
+                    survival *= blend_live_confidence(
+                        history[j], live_draft_confidences[i * confidence_stride + j]);
+                    if (survival < 0.12f) break;
+                }
+                extents.push_back(j);
+                continue;
             }
-            extents.push_back(j);
+            // Resident CUDA-graph target cost is a step function of prepared bucket width.
+            // Evaluate each bucket upgrade strictly causally at its first new draft position j
+            // using only confidences[0..j] and pre-round prior history[j+1..cap-1].
+            CostQuery proposal_q{};
+            proposal_q.head_columns            = initial.head_columns;
+            proposal_q.active_proposal_rows    = 1;
+            proposal_q.max_owner_proposal_rows = 1;
+            proposal_q.proposal_bucket =
+                detail::proposal_bucket(backend, initial, row.frontier, max_context);
+            const auto bucket_cost = [&](const RoundRoute& route, std::uint32_t verified) {
+                auto q = detail::route_query(route, 1, 1);
+                detail::use_proposal_cost(q, proposal_q);
+                q.active_target_tokens    = 1 + verified;
+                q.max_owner_target_tokens = 1 + verified;
+                q.target_bucket           = detail::target_bucket(row.frontier, verified, max_context);
+                return cost_model.predict_ms(q);
+            };
+            std::uint32_t kept   = 0;
+            double survival      = 1.0;
+            double expected_prev = 1.0;
+            double cost_prev     = bucket_cost(prepared.front(), 0);
+            for (const auto& route : prepared) {
+                if (route.width <= 1 || route.width > initial.width) continue;
+                const auto cap = std::min(limit, route.verification_limit(backend));
+                if (cap <= kept) continue;
+                const auto j = kept;
+                const double s_j =
+                    survival * blend_live_confidence(
+                                   history[j], live_draft_confidences[i * confidence_stride + j]);
+                double delta_e        = s_j;
+                double tail           = s_j;
+                const auto lookahead  = std::min(cap, j + 2);
+                for (std::uint32_t m = j + 1; m < lookahead; ++m) {
+                    tail *= history[m];
+                    delta_e += tail;
+                }
+                const double cost_next = bucket_cost(route, cap);
+                if ((expected_prev + delta_e) * cost_prev <= expected_prev * cost_next) break;
+                kept      = cap;
+                cost_prev = cost_next;
+                if (kept >= limit) break;
+                survival = s_j;
+                expected_prev += survival;
+                for (std::uint32_t m = j + 1; m < cap; ++m) {
+                    survival *= blend_live_confidence(
+                        history[m], live_draft_confidences[i * confidence_stride + m]);
+                    expected_prev += survival;
+                }
+            }
+            extents.push_back(kept);
         }
         // Route selection may pack the finalized extents but cannot change them. Confidence for
         // a later draft can depend on this row's earlier sampled tokens.

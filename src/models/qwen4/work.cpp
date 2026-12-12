@@ -10,14 +10,24 @@
 
 namespace ninfer::models::qwen4 {
 
+std::vector<std::uint32_t> narrow_dflash_widths(std::uint32_t draft_tokens) {
+    std::vector<std::uint32_t> widths;
+    const auto full = draft_tokens + 1;
+    for (const std::uint32_t candidate : {2U, 4U, 8U})
+        if (candidate < full) widths.push_back(candidate);
+    widths.push_back(full);
+    return widths;
+}
+
 std::shared_ptr<const speculative::DecodeGraphRoutes>
 make_decode_routes(const ExecutionShape& shape, const BatchExecutionPlan& batches) {
     if (batches.graph_shapes().empty()) return {};
-    const std::array narrow_widths{4U, shape.draft_tokens + 1};
-    const auto widths = shape.narrow_dflash_targets ? std::span<const std::uint32_t>(narrow_widths)
-                                                    : std::span<const std::uint32_t>{};
+    const auto narrow_widths =
+        shape.narrow_dflash_targets ? narrow_dflash_widths(shape.draft_tokens)
+                                    : std::vector<std::uint32_t>{};
     return std::make_shared<const speculative::DecodeGraphRoutes>(batches, shape.speculative,
-                                                                  shape.draft_tokens, widths);
+                                                                  shape.draft_tokens,
+                                                                  narrow_widths);
 }
 ExecutionWork ExecutionTypes::describe_work(const Work& work) {
     ExecutionWork result;
@@ -439,9 +449,10 @@ void WorkContract::validate(const Work& work, const runtime::DecisionRequest& re
         if (row.member >= rows.size() || !constrained(row.member) || positions[row.member])
             throw std::invalid_argument("Qwen4 decision request has an unexpected member");
         const auto verified = proposal ? proposal->draft_extents.at(row.member) : 0U;
-        if (row.drafts.size() != verified)
+        const bool narrowed = proposal && proposal->narrowing.has_value();
+        if (narrowed ? row.drafts.size() > verified : row.drafts.size() != verified)
             throw std::invalid_argument("Qwen4 grammar request differs from its verified prefix");
-        positions[row.member] = verified + 1;
+        positions[row.member] = static_cast<std::uint32_t>(row.drafts.size()) + 1;
     }
     for (std::size_t i = 0; i < rows.size(); ++i)
         if (constrained(i) != bool(positions[i]))
@@ -469,6 +480,9 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
     const bool prefill   = forward && forward->kind == ForwardKind::Prefill;
     if (commit.rows.size() != rows.size() || (!scoring && results.size() != rows.size()))
         throw std::logic_error("Qwen4 commit rows differ from its result");
+    const bool narrowed_bypass =
+        proposal && proposal->narrowing.has_value() && !scoring &&
+        std::ranges::all_of(results, [](const RowResult& r) { return r.drafts == 0; });
     std::unordered_map<std::uint32_t, std::unordered_set<std::int64_t>> reads, writes;
     for (std::size_t b = 0; b < rows.size(); ++b) {
         const auto& row    = commit.rows[b];
@@ -482,12 +496,16 @@ void WorkContract::validate_commit(const Work& work, std::span<const RowResult> 
                 throw std::logic_error("Qwen4 commit changes its prepared State binding");
         }
         if (!scoring) {
-            const auto& output = results[b];
-            const auto drafts  = proposal ? proposal->draft_extents[b] : 0U;
-            const bool top1 =
-                forward && forward->sample == SampleKind::NextToken && shape.draft_tokens;
-            const auto valid = [](float p) { return p >= 0.0f && p <= 1.0f; };
-            if (output.drafts != drafts || output.draft_confidences.size() != drafts ||
+            const auto& output     = results[b];
+            const auto max_drafts  = proposal ? proposal->draft_extents[b] : 0U;
+            const bool narrowed    = proposal && proposal->narrowing.has_value();
+            const bool top1        = shape.draft_tokens &&
+                              ((forward && forward->sample == SampleKind::NextToken) ||
+                               narrowed_bypass);
+            const auto valid       = [](float p) { return p >= 0.0f && p <= 1.0f; };
+            const bool bad_drafts  = narrowed ? output.drafts > max_drafts
+                                              : output.drafts != max_drafts;
+            if (bad_drafts || output.draft_confidences.size() != output.drafts ||
                 !std::ranges::all_of(output.draft_confidences, valid) ||
                 output.target_top1_probability.has_value() != top1 ||
                 (top1 && !valid(*output.target_top1_probability)))

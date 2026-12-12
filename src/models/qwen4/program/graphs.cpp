@@ -93,7 +93,8 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
     if (p.parameters.draft) {
         const auto steps                     = dimension(route.head_columns);
         capture.steps.emplace_back().forward = bind_dflash(p, buckets, batch, steps);
-        p.ple_driver.bind_proposal_block(capture, p.draft_proposals(batch, steps));
+        if (!p.shape.narrow_dflash_targets)
+            p.ple_driver.bind_proposal_block(capture, p.draft_proposals(batch, steps));
         if (p.ple_driver.requires_handoff())
             capture.before_readback = [&p] { p.gpu_timer.end_draft(true); };
     } else {
@@ -396,9 +397,10 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     GraphPreparation observation(device, mode);
     graph_inputs = std::make_unique<GraphInputs>(*this);
     graph_inputs->prepare();
-    const auto speculative = shape.speculative;
-    graphs = std::make_unique<models::DecodeGraphSuite>(
-        device, resources.workspace, speculative, ple_driver.requires_handoff(),
+    const auto speculative    = shape.speculative;
+    const bool split_proposal = ple_driver.requires_handoff() || shape.narrow_dflash_targets;
+    graphs                    = std::make_unique<models::DecodeGraphSuite>(
+        device, resources.workspace, speculative, split_proposal,
         parallel ? &*parallel : nullptr, resources.experts.get());
 
     const auto buckets = ops::ContextBucketRange::through(shape.max_context);

@@ -326,9 +326,11 @@ void RankProgramImpl::prepare_main() {
         const auto* forward    = std::get_if<ForwardWork>(&f.request.work.operation);
         const auto& route      = *f.graph_route;
         f.graph                = &graphs->target(route);
-        f.target_replay        = {.bucket        = ops::select_context_bucket(f.visible),
-                                  .head          = f.verify || forward->sample != SampleKind::None,
-                                  .active_tokens = dimension(f.batch.active_tokens)};
+        f.target_replay        = {
+            .bucket = ops::select_context_bucket(f.visible),
+            .head =
+                f.verify || f.bypassed_speculative || (forward && forward->sample != SampleKind::None),
+            .active_tokens = dimension(f.batch.active_tokens)};
         const bool constrained = std::ranges::any_of(f.rows, &WorkRow::constrained);
         if (f.target_replay.head && !f.first_sample && !constrained &&
             f.graph->supports_decision()) {
@@ -339,11 +341,13 @@ void RankProgramImpl::prepare_main() {
         if (!ple_driver.requires_handoff()) {
             if (f.verify) {
                 f.target_replay.readback = constrained;
-                const ProposalReplay proposal{.buckets = f.draft_buckets};
-                if (graphs->topology() == ProposalTopology::SplitProposal)
-                    graphs->launch_proposal(route, proposal);
-                else
-                    f.target_replay.proposal = proposal;
+                if (!f.narrowed) {
+                    const ProposalReplay proposal{.buckets = f.draft_buckets};
+                    if (graphs->topology() == ProposalTopology::SplitProposal)
+                        graphs->launch_proposal(route, proposal);
+                    else
+                        f.target_replay.proposal = proposal;
+                }
             }
             const auto progress = graphs->start_target(route, f.target_replay);
             request_decision();
@@ -418,7 +422,8 @@ void RankProgramImpl::after_main() {
     f.run.reset();
     const auto* source    = std::get_if<ForwardWork>(&f.request.work.operation);
     const bool speculative_decode =
-        shape.draft_tokens && source && source->kind == ForwardKind::Ordinary;
+        shape.draft_tokens &&
+        (f.bypassed_speculative || (source && source->kind == ForwardKind::Ordinary));
     if (f.packed) {
         for (auto member : f.packed->segments) {
             if (!f.rows[member].retain_sample) continue;

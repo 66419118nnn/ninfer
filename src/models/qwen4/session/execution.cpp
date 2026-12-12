@@ -239,6 +239,21 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         tx.round = selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
                                     p.cost_model, limits, adaptive, p.shape.max_context);
         if (!tx.round) return {};
+        const bool narrow = p.shape.narrow_dflash_targets && adaptive_length &&
+                            p.plan.context.ranks.size() == 1 && tx.round->route().width > 1;
+        if (narrow &&
+            !std::ranges::equal(tx.round->verify_drafts(), limits, [](auto depth, const auto& row) {
+                return !depth || depth == row.granted_limit;
+            })) {
+            // Freeze the full grant for each selected proposal row before any draws. The split
+            // target may causally narrow within that grant before executing or adopting tokens.
+            std::vector<std::uint32_t> full_extents(n);
+            for (std::size_t i = 0; i < n; ++i)
+                if (tx.round->verify_drafts()[i]) full_extents[i] = limits[i].granted_limit;
+            tx.round = speculative::DecodeRoundPlan::select(
+                options.speculative, p.shape.draft_tokens, 1, shape, path,
+                p.plan.decode_routes.get(), limits, full_extents);
+        }
         if (p.shape.draft_tokens) {
             tx.could_speculate.reserve(limits.size());
             for (const auto& row : limits) tx.could_speculate.push_back(row.granted_limit > 0);
@@ -264,9 +279,21 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 ? std::make_shared<const SpeculativeExecutionGeometry>(tx.round->geometry(path))
                 : nullptr;
         if (tx.round->route().width > 1) {
-            tx.kind        = Kind::Speculative;
-            work.operation = SpeculativeWork{
+            tx.kind = Kind::Speculative;
+            SpeculativeWork spec{
                 tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
+            if (narrow) {
+                auto& input = spec.narrowing.emplace(SplitProposalNarrowingInput{
+                    .cost         = p.cost_model,
+                    .rows         = {},
+                    .initial_plan = std::make_shared<speculative::DecodeRoundPlan>(*tx.round),
+                    .path         = path,
+                    .max_context  = p.shape.max_context});
+                input.rows.reserve(adaptive.size());
+                for (const auto& row : adaptive)
+                    input.rows.push_back({row.member, row.frontier, *row.state});
+            }
+            work.operation = std::move(spec);
         } else {
             ForwardWork ordinary{ForwardKind::Ordinary, SampleKind::NextToken, tx.rows};
             ordinary.shape       = shape;

@@ -61,12 +61,15 @@ void RankProgramImpl::prepare_dflash() {
     const auto width = work.speculative->verify_width;
     const auto steps = dimension(work.speculative->head_columns);
     const auto batch = dimension(f.physical.rows);
-    if (!ple_driver.require(f.ple, f.request.ticket, f.rows, width, f.physical.rows, true)) return;
+    const bool narrow = work.narrowing.has_value();
+    if (!narrow && !ple_driver.require(f.ple, f.request.ticket, f.rows, width, f.physical.rows, true))
+        return;
     f.verify = VerifyRound{width, work.draft_extents};
     f.tokens = width;
     prepare_main_inputs(f.rows, width);
 
-    const auto& d          = *resources.buffers().dflash;
+    const auto& io         = resources.buffers();
+    const auto& d          = *io.dflash;
     auto* columns          = static_cast<std::int32_t*>(host_tensor(d.valid_columns).data);
     auto* live             = static_cast<std::int32_t*>(host_tensor(d.proposal_rows).data);
     const auto block_width = shape.draft_tokens + 1;
@@ -78,14 +81,38 @@ void RankProgramImpl::prepare_dflash() {
     }
     const auto bucket = ops::select_context_bucket(visible);
     f.draft_buckets   = {bucket};
+    const auto drafts = draft_proposals(batch, steps);
+    if (narrow) {
+        if (f.graph_route) {
+            graphs->launch_proposal(*f.graph_route, {.buckets = f.draft_buckets});
+        } else {
+            install_decode(batch);
+            gpu_timer.begin_draft();
+            dflash_forward(batch, bucket, steps);
+            gpu_timer.end_draft();
+        }
+        const auto confidences = packed_tensor(*io.draft_confidences, {steps, batch});
+        copy_bytes_async(narrow_confidences.span().subspan(0, confidences.bytes()),
+                         {confidences.data, confidences.bytes(), cuda.device()}, cuda);
+        if (ple_driver.requires_handoff())
+            copy_bytes_async(draft_output.span().subspan(0, drafts.bytes()),
+                             {drafts.data, drafts.bytes(), cuda.device()}, cuda);
+        draft_copied.record(cuda.stream());
+        f.phase = ComputePhase::AwaitProposal;
+        return;
+    }
     if (f.graph_route && !ple_driver.requires_handoff()) {
         prepare_main();
         return;
     }
-    const auto drafts = draft_proposals(batch, steps);
     if (f.graph_route) {
-        graphs->launch_proposal(*f.graph_route, {.buckets = f.draft_buckets, .slot = f.ple->slot});
-        ple_driver.proposal_block_submitted(*f.ple, work.draft_extents, steps);
+        if (shape.narrow_dflash_targets) {
+            graphs->launch_proposal(*f.graph_route, {.buckets = f.draft_buckets});
+            ple_driver.append_block(f.ple, drafts, work.draft_extents);
+        } else {
+            graphs->launch_proposal(*f.graph_route, {.buckets = f.draft_buckets, .slot = f.ple->slot});
+            ple_driver.proposal_block_submitted(*f.ple, work.draft_extents, steps);
+        }
     } else {
         install_decode(batch);
         gpu_timer.begin_draft();
@@ -98,6 +125,69 @@ void RankProgramImpl::prepare_dflash() {
         ple_driver.lookup(f.batch, nullptr);
     }
     ple_driver.seal(f.ple, work.draft_extents);
+    prepare_main();
+}
+
+void RankProgramImpl::narrow_dflash_target() {
+    auto& f           = *compute;
+    const auto& work  = std::get<SpeculativeWork>(f.request.work.operation);
+    const auto& input = *work.narrowing;
+    const auto steps  = work.speculative->head_columns;
+    std::vector<speculative::AdaptiveRowInput> rows;
+    rows.reserve(input.rows.size());
+    for (const auto& row : input.rows) rows.push_back({row.member, row.frontier, &row.state});
+    const auto* confidences = static_cast<const float*>(narrow_confidences.data());
+    f.narrowed              = speculative::narrow_after_proposal(
+        shape.speculative, shape.draft_tokens, 1, input.path, resources.plan.decode_routes.get(),
+        input.cost, *input.initial_plan, rows, {confidences, f.rows.size() * steps}, steps,
+        input.max_context);
+    if (f.graph_route) f.graph_route = f.narrowed->target_route;
+    f.tokens = f.narrowed->target_route.width;
+    if (f.tokens > 1) {
+        f.verify               = VerifyRound{f.tokens, f.narrowed->verify_drafts};
+        f.bypassed_speculative = false;
+    } else {
+        f.verify.reset();
+        f.bypassed_speculative = true;
+    }
+    if (ple_driver.requires_handoff()) {
+        const auto* drafts = static_cast<const TokenId*>(draft_output.data());
+        f.narrowed_ple_rows.clear();
+        f.narrowed_ple_rows.reserve(f.rows.size());
+        for (std::size_t b = 0; b < f.rows.size(); ++b) {
+            auto row          = f.rows[b];
+            const auto extent = f.narrowed->verify_drafts[b];
+            row.ids.reserve(1 + extent);
+            for (std::uint32_t j = 0; j < extent; ++j) row.ids.push_back(drafts[b * steps + j]);
+            f.narrowed_ple_rows.push_back(std::move(row));
+        }
+    }
+}
+
+void RankProgramImpl::resume_narrowed_dflash() {
+    auto& f = *compute;
+    if (!draft_copied.ready()) return;
+    if (!f.narrowed) narrow_dflash_target();
+    if (ple_driver.requires_handoff() &&
+        !ple_driver.require(f.ple, f.request.ticket, f.narrowed_ple_rows, f.tokens, f.physical.rows,
+                            false))
+        return;
+    const auto batch = dimension(f.physical.rows);
+    const auto steps =
+        dimension(std::get<SpeculativeWork>(f.request.work.operation).speculative->head_columns);
+    prepare_main_inputs(f.rows, f.tokens);
+    if (f.graph_route) {
+        if (f.tokens > 1) install_decode(batch);
+    } else {
+        install_decode(batch);
+        if (f.verify) {
+            prepare_verify_ids(f.batch, steps);
+            if (!ple_driver.requires_handoff() &&
+                std::ranges::any_of(f.rows, &WorkRow::constrained))
+                read_drafts(f.batch);
+        }
+        ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr);
+    }
     prepare_main();
 }
 
