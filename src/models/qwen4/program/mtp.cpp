@@ -129,7 +129,7 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
 
 Tensor RankProgramImpl::draft_proposals(std::int32_t batch, std::int32_t columns) {
     const auto& drafts = resources.buffers().speculative->drafts;
-    return parameters.mtp
+    return (parameters.mtp && !parameters.dmtp)
                ? device_tensor(drafts).slice(0, 0, batch).slice(1, 0, columns).permute({1, 0, 2, 3})
                : packed_tensor(drafts, {columns, batch});
 }

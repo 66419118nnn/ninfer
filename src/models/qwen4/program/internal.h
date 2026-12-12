@@ -9,6 +9,7 @@
 #include "models/qwen4/execution/text.h"
 #include "models/qwen4/execution/mtp.h"
 #include "models/qwen4/execution/dflash.h"
+#include "models/qwen4/execution/dmtp.h"
 #include "models/common/graph/suite.h"
 #include "models/common/qwen/vision/vision.h"
 #include "models/common/vocabulary.h"
@@ -122,6 +123,22 @@ public:
     void prepare_dflash();
     void narrow_dflash_target();
     void resume_narrowed_dflash();
+    void prepare_dmtp();
+    void narrow_dmtp_target();
+    void resume_narrowed_dmtp();
+    [[nodiscard]] execution::DmtpOutputs dmtp_outputs(int batch, int steps);
+    void dmtp_propose_t1(int batch, int steps, std::uint32_t visible,
+#if CUDART_VERSION >= 12040
+                         cudaGraphConditionalHandle cond_handle = 0,
+#else
+                         std::uint64_t cond_handle = 0,
+#endif
+                         const execution::QsaSubmit& = {});
+    void dmtp_propose_tail(int batch, int steps);
+    void dmtp_forward(int batch, int steps, std::uint32_t visible,
+                      const execution::QsaSubmit& = {});
+    void append_dmtp_context(const execution::BatchView&, const Tensor& counts);
+    void append_packed_dmtp_context(const PackedPrefill&);
     [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
     void dflash_forward(int batch, ops::ContextBucket, int steps,
                         const execution::DraftSubmit& = {});
@@ -204,6 +221,7 @@ public:
     CudaCompletionEvent draft_copied;
     PinnedHostBuffer draft_output;
     PinnedHostBuffer narrow_confidences;
+    PinnedHostBuffer dmtp_tail_ran;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     std::unique_ptr<GraphInputs> graph_inputs;

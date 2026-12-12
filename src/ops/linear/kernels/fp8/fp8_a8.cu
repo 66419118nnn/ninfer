@@ -157,6 +157,9 @@ void launch_fp8_a8_quantize(const Tensor& x, const Weight& weight, Fp8A8Workspac
     case Fp8Activation8192Geometry::kInputRows:
         launch_quantize_exact<Fp8Activation8192Geometry, 256>(x, workspace, stream);
         return;
+    case Fp8Activation10240Geometry::kInputRows:
+        launch_quantize_exact<Fp8Activation10240Geometry, 256>(x, workspace, stream);
+        return;
     case Fp8Activation17408Geometry::kInputRows:
         launch_quantize_exact<Fp8Activation17408Geometry, 256>(x, workspace, stream);
         return;

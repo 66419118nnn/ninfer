@@ -12,8 +12,9 @@
 namespace ninfer::models::qwen4::detail {
 
 Tensor RankProgramImpl::draft_features(const execution::BatchView& call) {
-    if (!parameters.draft) return {};
-    const auto& field = resources.buffers().dflash->features;
+    if (!parameters.draft && !parameters.dmtp) return {};
+    const auto& field = parameters.dmtp ? resources.buffers().dmtp->features
+                                        : resources.buffers().dflash->features;
     return packed_tensor(field, {field.shape[0], call.tokens, call.batch});
 }
 
@@ -192,7 +193,7 @@ void RankProgramImpl::resume_narrowed_dflash() {
 }
 
 void RankProgramImpl::accept_forward(int batch, int width, int steps) {
-    if (parameters.draft)
+    if (parameters.draft || parameters.dmtp)
         accept_dflash(batch, width, steps);
     else
         accept_mtp(batch, width);
@@ -200,9 +201,13 @@ void RankProgramImpl::accept_forward(int batch, int width, int steps) {
 
 void RankProgramImpl::accept_dflash(int batch, int width, int steps) {
     const auto& io      = resources.buffers();
-    const auto& d       = *io.dflash;
-    const auto k        = dimension(parameters.profile->config.draft->dflash2->selector_top_k);
-    const auto verified = std::min(steps, width - 1);
+    const auto k        = parameters.dmtp
+                              ? 16
+                              : dimension(parameters.profile->config.draft->dflash2->selector_top_k);
+    const auto& cand_ids_region =
+        parameters.dmtp ? io.dmtp->candidate_ids : io.dflash->candidate_ids;
+    const auto& proposal_q_region = parameters.dmtp ? io.dmtp->proposal_q : io.dflash->proposal_q;
+    const auto verified           = std::min(steps, width - 1);
     const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
     const auto logits =
         packed_tensor(*io.logits, {dimension(parameters.profile->local.vocabulary), width, batch});
@@ -212,8 +217,8 @@ void RankProgramImpl::accept_dflash(int batch, int width, int steps) {
         logits, static_cast<const ops::SamplingConfig*>(device_tensor(*io.sampling).data),
         row(io.decode.valid_columns), row(io.decode.live_rows),
         draft_proposals(batch, steps).slice(0, 0, verified),
-        packed_tensor(d.candidate_ids, {k, steps, batch}).slice(1, 0, verified),
-        packed_tensor(d.proposal_q, {k, steps, batch}).slice(1, 0, verified),
+        packed_tensor(cand_ids_region, {k, steps, batch}).slice(1, 0, verified),
+        packed_tensor(proposal_q_region, {k, steps, batch}).slice(1, 0, verified),
         row(io.speculative->extents), row(io.decode.sampling_positions), licensed, counts);
 }
 

@@ -50,6 +50,13 @@ struct DFlashBufferLayout {
     std::optional<PackedDraftLayout> packed;
 };
 
+struct DmtpBufferLayout {
+    TensorRegion early_exit_tau;
+    TensorRegion features;
+    TensorRegion candidate_ids, proposal_q;
+    TensorRegion t1_ids, t1_frontiers, tail_ran;
+};
+
 struct PackedInputLayout {
     TensorRegion ids, positions, rope_positions;
     TensorRegion cu_seqlens, seq_lengths, token_to_seq;
@@ -75,6 +82,7 @@ struct BufferLayout {
     std::optional<MtpBufferLayout> mtp;
     std::optional<SpeculativeBufferLayout> speculative;
     std::optional<DFlashBufferLayout> dflash;
+    std::optional<DmtpBufferLayout> dmtp;
     std::optional<TensorRegion> logits;
     std::optional<TensorRegion> ple_embedding, vocabulary_local, vocabulary_gathered;
     std::optional<TensorRegion> sampled_ids, output_counts;

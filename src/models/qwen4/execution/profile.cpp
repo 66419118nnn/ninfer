@@ -110,8 +110,8 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
                                              std::span<const BoundWeight> weights,
                                              std::span<const moe::ExpertDescription> experts,
                                              const RankPlan& rank) {
-    if (source.config().draft && rank.size != 1)
-        throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
+    if ((source.config().draft || source.config().dmtp) && rank.size != 1)
+        throw std::invalid_argument("Qwen4 DFlash2/DMTP requires a single GPU");
     if (rank.size > 1 && experts.size() != source.expert_banks().size())
         throw std::invalid_argument("Qwen4 local expert descriptions are incomplete");
     auto out                   = std::make_shared<ModelProfile>();
@@ -142,6 +142,16 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
                          d.block(m.layer),           d.final_hc(m.final_hc),  d.history(m.layer)};
     }
     out->text.feature_slots.assign(out->text.layers.size(), -1);
+    if (out->config.dmtp) {
+        // Target taps [0, 10, 20, 30, 39] post_next_hc_mix:
+        // layers 0/10/20/30 are captured at attention_hc output of layers 1/11/21/31;
+        // layer 39 is captured at final_hc.mix output in TextRun::finish.
+        out->text.feature_slots.at(1)  = 0;
+        out->text.feature_slots.at(11) = 1;
+        out->text.feature_slots.at(21) = 2;
+        out->text.feature_slots.at(31) = 3;
+        out->text.final_feature_slot   = 4;
+    }
     if (w.draft) {
         const auto& dw           = *w.draft;
         const auto& dc           = *out->config.draft;

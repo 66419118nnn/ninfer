@@ -34,6 +34,29 @@ StateLayout plan_state_image(const Config& config, const GdnConfig& gdn,
                                              dimension(d.attention.num_key_value_heads),
                                              dimension(d.attention.head_dim));
     }
+    if (config.dmtp) {
+        const auto swa_k = b.add(DType::U8, {ops::kDmtpKvDim, ops::kDmtpSwaSlots},
+                                 ops::kDmtpLayers - 1, "DMTP SWA keys");
+        const auto swa_v = b.add(DType::U8, {ops::kDmtpKvDim, ops::kDmtpSwaSlots},
+                                 ops::kDmtpLayers - 1, "DMTP SWA values");
+        const auto swa_scales = b.add(DType::FP32, {4, ops::kDmtpSwaSlots}, ops::kDmtpLayers - 1,
+                                      "DMTP SWA scales");
+        const auto full_k =
+            b.add(DType::U8, {ops::kDmtpKvDim, ops::kDmtpFullSlots}, 1, "DMTP full keys");
+        const auto full_v =
+            b.add(DType::U8, {ops::kDmtpKvDim, ops::kDmtpFullSlots}, 1, "DMTP full values");
+        const auto full_scales =
+            b.add(DType::FP32, {4, ops::kDmtpFullSlots}, 1, "DMTP full scales");
+        out.dmtp = DmtpStateLayout{
+            .swa_k       = swa_k,
+            .swa_v       = swa_v,
+            .swa_scales  = swa_scales,
+            .full_k      = full_k,
+            .full_v      = full_v,
+            .full_scales = full_scales,
+            .group       = b.group(swa_k, full_scales),
+        };
+    }
     out.images = b.finish();
     return out;
 }
@@ -82,6 +105,33 @@ const CyclicKVCacheView& StateViews::draft() const { return draft_.value(); }
 
 CyclicKVCacheLayerView StateViews::draft_layer(std::uint32_t layer, const Tensor& offsets) const {
     return draft().layer_view(layer, offsets);
+}
+
+ops::DmtpCacheLayerView StateViews::dmtp_layer(std::uint32_t layer, const Tensor& offsets) const {
+    const auto& d      = layout_.dmtp.value();
+    const auto& fields = layout_.images.fields;
+    ops::DmtpCacheLayerView view{};
+    view.base          = static_cast<std::byte*>(storage_.backing().data);
+    view.state_offsets = static_cast<const std::int64_t*>(offsets.data);
+    if (layer + 1 < static_cast<std::uint32_t>(ops::kDmtpLayers)) {
+        const auto& kf           = fields.at(d.swa_k.index);
+        const auto& vf           = fields.at(d.swa_v.index);
+        const auto& sf           = fields.at(d.swa_scales.index);
+        view.k_field_offset      = kf.tensor.region.offset + std::size_t(layer) * kf.layer_stride;
+        view.v_field_offset      = vf.tensor.region.offset + std::size_t(layer) * vf.layer_stride;
+        view.scales_field_offset = sf.tensor.region.offset + std::size_t(layer) * sf.layer_stride;
+        view.capacity_mask       = ops::kDmtpSwaSlots - 1;
+        view.is_fp8              = true;
+    } else if (layer + 1 == static_cast<std::uint32_t>(ops::kDmtpLayers)) {
+        view.k_field_offset      = fields.at(d.full_k.index).tensor.region.offset;
+        view.v_field_offset      = fields.at(d.full_v.index).tensor.region.offset;
+        view.scales_field_offset = fields.at(d.full_scales.index).tensor.region.offset;
+        view.capacity_mask       = ops::kDmtpFullSlots - 1;
+        view.is_fp8              = true;
+    } else {
+        throw std::out_of_range("DMTP layer index out of range");
+    }
+    return view;
 }
 
 } // namespace ninfer::models::qwen4

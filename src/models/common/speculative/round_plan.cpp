@@ -20,7 +20,7 @@ DecodeGraphRoutes::DecodeGraphRoutes(const BatchExecutionPlan& batches, Speculat
     if (k == UINT32_MAX) throw std::invalid_argument("invalid graph draft window");
     if (!target_widths.empty() &&
         ((backend != SpeculativeBackend::DFlash && backend != SpeculativeBackend::DFlash2 &&
-          backend != SpeculativeBackend::DSpark) ||
+          backend != SpeculativeBackend::DSpark && backend != SpeculativeBackend::Dmtp) ||
          target_widths.front() < 2 || target_widths.back() != k + 1 ||
          !std::ranges::is_sorted(target_widths) ||
          std::ranges::adjacent_find(target_widths) != target_widths.end()))
@@ -96,7 +96,7 @@ void RoundRoute::validate(SpeculativeBackend backend, std::uint32_t k) const {
             (graph_entry ? width != k + 1 : mtp_steps + 1 != width))
             throw std::invalid_argument("invalid MTP proposal route");
     } else if ((backend != SpeculativeBackend::DFlash && backend != SpeculativeBackend::DFlash2 &&
-                backend != SpeculativeBackend::DSpark) ||
+                backend != SpeculativeBackend::DSpark && backend != SpeculativeBackend::Dmtp) ||
                mtp_steps ||
                head_columns != (graph_entry ? block_graph_columns(backend, width, k) : width - 1)) {
         throw std::invalid_argument("invalid block proposal route");

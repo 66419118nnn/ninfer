@@ -1,5 +1,6 @@
 #include "models/qwen4/program/planning.h"
 #include "models/qwen4/execution/dflash.h"
+#include "models/qwen4/execution/dmtp.h"
 #include "models/qwen4/work.h"
 #include "models/qwen4/ple/placement.h"
 #include "models/qwen4/parallel/plan.h"
@@ -67,6 +68,14 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         if (o.speculative.draft_tokens || o.speculative.proposal_head != ProposalHead::Full)
             throw std::invalid_argument(
                 "disabled speculation requires zero drafts and the full head");
+    } else if (profile.config.dmtp) {
+        if (!o.speculative.draft_tokens || o.speculative.draft_tokens > 7)
+            throw std::invalid_argument("Qwen4 DMTP draft count must be in [1,7]");
+        if (o.speculative.dmtp_path.empty())
+            throw std::invalid_argument("Qwen4 DMTP requires speculative.dmtp_path");
+        if (!(o.speculative.dmtp_early_exit_tau >= 0.0F &&
+              o.speculative.dmtp_early_exit_tau <= 1.0F))
+            throw std::invalid_argument("Qwen4 DMTP early-exit tau must be in [0,1]");
     } else if (profile.mtp && (!o.speculative.draft_tokens || o.speculative.draft_tokens > 5)) {
         throw std::invalid_argument("Qwen4 MTP draft count must be in [1,5]");
     } else if (profile.draft && (!o.speculative.draft_tokens || o.speculative.draft_tokens > 15)) {
@@ -93,6 +102,13 @@ execution::WorkspacePlan runtime_workspace(const execution::ModelProfile& profil
             profile, dimension(shape.draft_tokens + 1), dimension(shape.max_concurrency),
             shape.max_context);
         const auto context = execution::draft_context_workspace_capacity(profile, shape);
+        workspace.general_bytes = std::max({workspace.general_bytes, proposal, context});
+        workspace.bytes         = std::max(workspace.bytes, workspace.general_bytes);
+    }
+    if (profile.config.dmtp) {
+        const auto proposal =
+            execution::dmtp_workspace_capacity(profile, dimension(shape.max_concurrency));
+        const auto context = execution::dmtp_context_workspace_capacity(profile, shape);
         workspace.general_bytes = std::max({workspace.general_bytes, proposal, context});
         workspace.bytes         = std::max(workspace.bytes, workspace.general_bytes);
     }
@@ -153,6 +169,7 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     if (out.shape.narrow_dflash_targets)
         out.pinned_narrow_confidence_bytes =
             o.speculative.draft_tokens * o.max_concurrency * sizeof(float);
+    if (out.profile->config.dmtp) out.pinned_dmtp_tail_bytes = sizeof(std::int32_t);
     if (out.persistent.buffers.sampled_ids) {
         out.pinned_sampling_bytes = out.persistent.buffers.grammar_masks->region.bytes;
         const auto& buffers       = out.persistent.buffers;
@@ -168,7 +185,9 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
 } // namespace
 
 bool narrow_dflash_targets(const EngineOptions& o) noexcept {
-    return o.use_cuda_graph && o.speculative.backend == SpeculativeBackend::DFlash2 &&
+    return o.use_cuda_graph &&
+           (o.speculative.backend == SpeculativeBackend::DFlash2 ||
+            o.speculative.backend == SpeculativeBackend::Dmtp) &&
            o.speculative.draft_tokens >= 2 &&
            o.speculative.length_policy == SpeculativeLengthPolicy::Adaptive;
 }
@@ -188,7 +207,8 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.speculative.length_policy,
             o.linear_state_dtype,
             o.speculative.backend,
-            narrow_dflash_targets(o)};
+            narrow_dflash_targets(o),
+            o.speculative.dmtp_early_exit_tau};
 }
 
 std::size_t ExecutionPlan::device_bytes() const {
@@ -220,7 +240,7 @@ std::size_t ExecutionPlan::host_reservation_bytes() const {
     const auto expert =
         moe ? moe->description().bridge_pinned_bytes + moe->description().cpu_workspace_bytes : 0;
     return host_context_bytes + pinned_draft_bytes + pinned_narrow_confidence_bytes +
-           ple_prepare_bytes + ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes +
+           pinned_dmtp_tail_bytes + ple_prepare_bytes + ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes +
            pinned_io_bytes + pinned_output_bytes + pinned_sampling_bytes +
            pinned_ple_handoff_bytes + pinned_context_bytes() + pinned_aux_bytes() +
            pinned_context_counts_bytes() + expert +

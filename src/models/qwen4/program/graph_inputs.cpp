@@ -68,6 +68,14 @@ void GraphInputs::prepare() {
             CUDA_CHECK(cudaMemsetAsync(value.data, 0, value.bytes(), owner_.cuda.stream()));
         }
     }
+    if (buffers.dmtp) {
+        for (const auto* region : {&buffers.dmtp->features, &buffers.dmtp->t1_ids,
+                                   &buffers.dmtp->t1_frontiers, &buffers.dmtp->tail_ran,
+                                   &buffers.dmtp->early_exit_tau}) {
+            const auto value = r.tensor(*region);
+            CUDA_CHECK(cudaMemsetAsync(value.data, 0, value.bytes(), owner_.cuda.stream()));
+        }
+    }
     std::vector<ops::SamplingConfig> configs(owner_.shape.max_concurrency);
     for (auto& config : configs) config.temperature = 0;
     const auto target = r.tensor(*buffers.sampling);
@@ -124,6 +132,10 @@ void GraphInputs::stage_proposal(execution::BatchView call, std::uint32_t depth,
         }
         write(io.dflash->valid_columns, block_columns);
         write(io.dflash->proposal_rows, proposal_rows);
+    }
+    if (io.dmtp) {
+        const float zero_tau = 0.0f;
+        write_values<float>(r.tensor(io.dmtp->early_exit_tau), {&zero_tau, 1}, owner_.cuda);
     }
     write(io.speculative->extents, extents);
     write_values<std::int32_t>(call.valid_columns, columns, owner_.cuda);

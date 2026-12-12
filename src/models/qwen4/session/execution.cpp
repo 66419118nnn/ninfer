@@ -215,7 +215,8 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 throw std::logic_error("decode row is not executable");
             s.membership_mark = mark;
             const auto room        = p.shape.max_context - f - 1;
-            const bool can_propose = options.mtp() ? f != 0 : p.shape.draft_tokens <= room;
+            const bool uses_mtp    = p.definition->config().mtp;
+            const bool can_propose = uses_mtp ? (f != 0 && room != 0) : p.shape.draft_tokens <= room;
             const auto hard =
                 can_propose ? std::min({p.shape.draft_tokens, selection.draft_budget(b), room})
                             : 0U;
@@ -225,7 +226,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             if (hard) {
                 growth[b].text.emplace(p.directory.pool(0).histories(), s.histories[0].handle(), f,
                                        f + 1);
-                if (options.mtp())
+                if (uses_mtp)
                     growth[b].backend.emplace(
                         p.directory.pool(1).histories(), s.histories[1].handle(),
                         *s.continuation.metadata.mtp_frontier, mtp_history_frontier(f + 1));
@@ -239,17 +240,24 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
         tx.round = selection.select(p.shape.length_policy, shape, path, p.plan.decode_routes.get(),
                                     p.cost_model, limits, adaptive, p.shape.max_context);
         if (!tx.round) return {};
-        const bool narrow = p.shape.narrow_dflash_targets && adaptive_length &&
-                            p.plan.context.ranks.size() == 1 && tx.round->route().width > 1;
+        const bool dmtp_narrow =
+            p.shape.speculative == SpeculativeBackend::Dmtp && p.shape.narrow_dflash_targets &&
+            adaptive_length && p.plan.context.ranks.size() == 1 &&
+            std::ranges::any_of(limits, [](const auto& row) { return row.granted_limit > 0; });
+        const bool narrow =
+            dmtp_narrow || (p.shape.narrow_dflash_targets && adaptive_length &&
+                            p.plan.context.ranks.size() == 1 && tx.round->route().width > 1);
         if (narrow &&
-            !std::ranges::equal(tx.round->verify_drafts(), limits, [](auto depth, const auto& row) {
-                return !depth || depth == row.granted_limit;
-            })) {
+            (dmtp_narrow ||
+             !std::ranges::equal(tx.round->verify_drafts(), limits, [](auto depth, const auto& row) {
+                 return !depth || depth == row.granted_limit;
+             }))) {
             // Freeze the full grant for each selected proposal row before any draws. The split
             // target may causally narrow within that grant before executing or adopting tokens.
             std::vector<std::uint32_t> full_extents(n);
             for (std::size_t i = 0; i < n; ++i)
-                if (tx.round->verify_drafts()[i]) full_extents[i] = limits[i].granted_limit;
+                if (dmtp_narrow ? (limits[i].granted_limit > 0) : (tx.round->verify_drafts()[i] > 0))
+                    full_extents[i] = limits[i].granted_limit;
             tx.round = speculative::DecodeRoundPlan::select(
                 options.speculative, p.shape.draft_tokens, 1, shape, path,
                 p.plan.decode_routes.get(), limits, full_extents);

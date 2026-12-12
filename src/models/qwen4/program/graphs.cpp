@@ -78,6 +78,43 @@ ReadoutCapture bind_dflash(RankProgramImpl& p, ops::ContextBucketRange buckets, 
     return capture;
 }
 
+ReadoutCapture bind_dmtp(RankProgramImpl& p, ops::ContextBucketRange buckets, int batch,
+                         int steps) {
+    execution::QsaReadout call;
+    {
+        auto run = p.draft_run(0, batch, p.shape.max_context);
+        call     = run.local_qsa().readout(buckets);
+    }
+    ReadoutCapture capture;
+    bind_qsa(capture.readouts, p.device, buckets, call);
+    std::shared_ptr<DecodeGraphDefinition> tail_graph;
+    if (steps > 1) {
+        tail_graph = std::make_shared<DecodeGraphDefinition>();
+        tail_graph->capture(p.device.stream(),
+                            [&p, batch, steps] { p.dmtp_propose_tail(batch, steps); });
+    }
+    capture.body = [&p, batch, steps, call, tail_graph](const ReadoutRecorder& record) {
+#if CUDART_VERSION >= 12040
+        const auto cond_handle =
+            tail_graph ? DecodeGraphDefinition::create_conditional_handle(p.cuda.stream(), 0) : 0;
+#else
+        const std::uint64_t cond_handle = 0;
+#endif
+        p.dmtp_propose_t1(batch, steps, p.shape.max_context, cond_handle,
+                          [&](const execution::QsaReadout& actual) {
+                              record_qsa(record, call, actual);
+                          });
+        if (tail_graph) {
+#if CUDART_VERSION >= 12040
+            (void)tail_graph->append_conditional_to(p.cuda.stream(), cond_handle);
+#else
+            p.dmtp_propose_tail(batch, steps);
+#endif
+        }
+    };
+    return capture;
+}
+
 ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange buckets,
                               const speculative::RoundRoute& route) {
     const int batch = dimension(route.shape.rows);
@@ -90,7 +127,14 @@ ProposalCapture bind_proposal(RankProgramImpl& p, ops::ContextBucketRange bucket
     };
     if (!p.ple_driver.requires_handoff())
         capture.before_readback = [&p] { p.gpu_timer.end_draft(true); };
-    if (p.parameters.draft) {
+    if (p.parameters.dmtp) {
+        const auto steps                     = dimension(route.head_columns);
+        capture.steps.emplace_back().forward = bind_dmtp(p, buckets, batch, steps);
+        if (!p.shape.narrow_dflash_targets)
+            p.ple_driver.bind_proposal_block(capture, p.draft_proposals(batch, steps));
+        if (p.ple_driver.requires_handoff())
+            capture.before_readback = [&p] { p.gpu_timer.end_draft(true); };
+    } else if (p.parameters.draft) {
         const auto steps                     = dimension(route.head_columns);
         capture.steps.emplace_back().forward = bind_dflash(p, buckets, batch, steps);
         if (!p.shape.narrow_dflash_targets)
@@ -209,7 +253,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
                                            const ReadoutRecorder& record) {
             p.gpu_timer.begin_target(true);
             if (batch.tokens == 1) p.install_decode(batch.batch);
-            else if (p.parameters.draft)
+            else if (p.parameters.draft || p.parameters.dmtp)
                 p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
             auto run         = main_run(p, batch, p.cuda);
             std::size_t next = 0;
@@ -234,7 +278,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
             if (!verify) p.install_decode(batch.batch);
             p.gpu_timer.begin_target(true);
             if (verify) {
-                if (p.parameters.draft)
+                if (p.parameters.draft || p.parameters.dmtp)
                     p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
                 p.read_drafts(batch, readback);
             }
@@ -268,7 +312,7 @@ OffloadedTargetCapture bind_offloaded(RankProgramImpl& p, ops::ContextBucketRang
                                    .physical_tokens = geometry.physical_tokens};
     capture.prefix = [&p, batch, run] {
         if (batch.tokens == 1) p.install_decode(batch.batch);
-        else if (p.parameters.draft)
+        else if (p.parameters.draft || p.parameters.dmtp)
             p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
         if (!p.ple_driver.requires_handoff()) {
             p.gpu_timer.begin_target(true);
@@ -333,14 +377,21 @@ void warmup_readouts(RankProgramImpl& p, GraphInputs& inputs, ops::ContextBucket
                         p.parameters.text.layers[layer].mixer))
                     run.local_qsa(layer).execute();
         }
-        if (route.head_columns) {
-            inputs.stage_proposal(batch, route.verification_limit(p.shape.speculative), visible);
-            auto draft = p.dflash_run(rows, bucket, route.head_columns);
-            draft.stem();
-            for (std::uint32_t layer = 0; layer < p.parameters.draft->layers.size(); ++layer)
-                draft.attention(layer);
-        }
         const auto& io = p.resources.buffers();
+        if (route.head_columns) {
+            if (p.parameters.dmtp) {
+                inputs.batch(p.resources.mtp_batch(io.mtp->draft_steps[0], 1, rows, visible),
+                             visible);
+                auto run = p.draft_run(0, rows, visible);
+                run.local_qsa().execute();
+            } else {
+                inputs.stage_proposal(batch, route.verification_limit(p.shape.speculative), visible);
+                auto draft = p.dflash_run(rows, bucket, route.head_columns);
+                draft.stem();
+                for (std::uint32_t layer = 0; layer < p.parameters.draft->layers.size(); ++layer)
+                    draft.attention(layer);
+            }
+        }
         for (std::uint32_t step = 0; step < route.mtp_steps; ++step) {
             inputs.batch(p.resources.mtp_batch(io.mtp->draft_steps[step], 1, rows, visible),
                          visible);
@@ -353,7 +404,7 @@ void warmup_readouts(RankProgramImpl& p, GraphInputs& inputs, ops::ContextBucket
 void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
     const bool verify = batch.tokens > 1;
     if (!verify) p.install_decode(batch.batch);
-    else if (p.parameters.draft)
+    else if (p.parameters.draft || p.parameters.dmtp)
         p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
     if (!p.ple_driver.requires_handoff()) {
         p.gpu_timer.begin_target();
@@ -397,8 +448,9 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     GraphPreparation observation(device, mode);
     graph_inputs = std::make_unique<GraphInputs>(*this);
     graph_inputs->prepare();
-    const auto speculative    = shape.speculative;
-    const bool split_proposal = ple_driver.requires_handoff() || shape.narrow_dflash_targets;
+    const auto speculative = shape.speculative;
+    const bool split_proposal =
+        ple_driver.requires_handoff() || shape.narrow_dflash_targets || bool(parameters.dmtp);
     graphs                    = std::make_unique<models::DecodeGraphSuite>(
         device, resources.workspace, speculative, split_proposal,
         parallel ? &*parallel : nullptr, resources.experts.get());
@@ -414,7 +466,8 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         const bool verify = width > 1;
         resources.select_batch(rows);
         if (!observation.capturing() &&
-            (!verify || parameters.draft || route.mtp_steps == shape.draft_tokens))
+            (!verify || parameters.draft || parameters.dmtp ||
+             route.mtp_steps == shape.draft_tokens))
             warmup_readouts(*this, *graph_inputs, buckets, route);
         main              = resources.main_batch(width, rows, shape.max_context);
         const auto active = resources.plan.batches->minimum_rows(rows);
@@ -426,7 +479,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
                               ? 1U
                               : std::min(depth, shape.max_context - 1) + 1);
         } else {
-            if (speculative == SpeculativeBackend::Mtp)
+            if (speculative == SpeculativeBackend::Mtp || speculative == SpeculativeBackend::Dmtp)
                 graph_inputs->batch(resources.mtp_batch(resources.buffers().mtp->draft_steps[0], 1,
                                                         rows, shape.max_context),
                                     shape.max_context);
@@ -434,7 +487,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
             graph_inputs->stage();
             main.active_tokens = active;
         }
-        if (parameters.draft ||
+        if (parameters.draft || parameters.dmtp ||
             (parameters.mtp && (!verify || route.mtp_steps == shape.draft_tokens)))
             graph_inputs->stage_commit(rows, width);
         draft_buckets.assign(route.head_columns ? 1 : route.mtp_steps, buckets.last);
@@ -449,7 +502,9 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
     bindings.warmup_proposal = [&](const speculative::RoundRoute& route) {
         install_decode(main.batch);
         if (!ple_driver.requires_handoff()) gpu_timer.begin_draft();
-        if (parameters.draft) {
+        if (parameters.dmtp) {
+            dmtp_forward(main.batch, dimension(route.head_columns), shape.max_context);
+        } else if (parameters.draft) {
             dflash_forward(main.batch, buckets.last, dimension(route.head_columns));
         } else {
             for (std::uint32_t step = 0; step < route.mtp_steps; ++step)

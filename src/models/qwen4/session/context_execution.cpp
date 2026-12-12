@@ -56,7 +56,7 @@ ResidencyBinding SessionImpl::context_binding(BindOperation& operation) {
         sequence.continuation.metadata = {
             0, sequence.request->prompt.rope_delta,
             definition->config().text.ple ? std::optional{std::array{eos, eos}} : std::nullopt,
-            definition->options().mtp() ? std::optional<std::uint32_t>{0} : std::nullopt};
+            definition->config().mtp ? std::optional<std::uint32_t>{0} : std::nullopt};
     }
     while (sequence.next_capture < sequence.captures.size() &&
            sequence.captures[sequence.next_capture].frontier <= operation.frontier)

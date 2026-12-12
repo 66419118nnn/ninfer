@@ -40,6 +40,7 @@ struct ExecutionPlan {
     std::size_t pinned_ple_handoff_bytes       = 0;
     std::size_t pinned_draft_bytes             = 0;
     std::size_t pinned_narrow_confidence_bytes = 0;
+    std::size_t pinned_dmtp_tail_bytes         = 0;
     runtime::ContextCapacityResolution capacity;
     std::uint32_t checkpoint_interval = 8192;
     bool graph_probe                  = false;

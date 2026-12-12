@@ -120,6 +120,7 @@ struct Config {
     std::optional<qwen::VisionConfig> vision;
     bool mtp = false;
     std::optional<dflash::Config> draft;
+    bool dmtp = false;
 };
 
 [[nodiscard]] Config parse_config(const artifact::Directory&, const LoadOptions&);

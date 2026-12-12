@@ -69,7 +69,9 @@ void RankProgramImpl::advance_compute() {
         switch (f.phase) {
         case ComputePhase::Prepare:
             if (std::holds_alternative<SpeculativeWork>(f.request.work.operation)) {
-                if (parameters.draft)
+                if (parameters.dmtp)
+                    prepare_dmtp();
+                else if (parameters.draft)
                     prepare_dflash();
                 else
                     prepare_mtp();
@@ -79,7 +81,10 @@ void RankProgramImpl::advance_compute() {
             if (f.phase == ComputePhase::Prepare) return;
             break;
         case ComputePhase::AwaitProposal:
-            resume_narrowed_dflash();
+            if (parameters.dmtp)
+                resume_narrowed_dmtp();
+            else
+                resume_narrowed_dflash();
             if (f.phase == ComputePhase::AwaitProposal) return;
             break;
         case ComputePhase::Prefix:

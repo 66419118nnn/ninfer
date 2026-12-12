@@ -231,6 +231,7 @@ enum class SpeculativeBackend : std::uint8_t {
     DFlash,
     DFlash2,
     DSpark,
+    Dmtp,
 };
 
 // Request-stage wall timings retained for end-to-end latency/rate reporting. Prefill/decode are

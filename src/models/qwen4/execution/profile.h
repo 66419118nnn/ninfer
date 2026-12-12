@@ -55,6 +55,7 @@ struct BlockProfile {
 struct TextProfile {
     std::vector<BlockProfile> layers;
     std::vector<int> feature_slots;
+    int final_feature_slot = -1;
     ops::HcFinalMixProfile final_hc;
     std::optional<ops::LinearProfile> ple;
     ops::LinearProfile head;

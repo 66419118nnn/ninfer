@@ -225,8 +225,42 @@ void TextRun::enter_sequence_parallel() {
 }
 
 void TextRun::finish(Tensor sample, Tensor logits, std::span<const std::int32_t> columns) {
-    const auto& p = parameters_.text;
+    const auto& p        = parameters_.text;
+    const int final_slot = parameters_.profile->text.final_feature_slot;
+    const auto capture_final_feature = [&](const Tensor& full) {
+        if (!execution_.features.data || final_slot < 0) return;
+        const auto h          = full.ne[0];
+        const auto rows       = static_cast<std::size_t>(full.ne[1]);
+        const auto width      = static_cast<std::size_t>(h) * sizeof(std::uint16_t);
+        auto dest             = execution_.features.view({execution_.features.ne[0], full.ne[1]})
+                        .slice(0, final_slot * h, h);
+        const auto pitch      = static_cast<std::size_t>(dest.nb[1]);
+        const auto dest_bytes = (rows - 1) * pitch + width;
+        copy_rows_async({dest.data, dest_bytes, dest.device}, pitch,
+                        {full.data, full.bytes(), full.device},
+                        static_cast<std::size_t>(full.nb[1]), width, rows, cuda_);
+    };
     if (!columns.empty()) {
+        if (execution_.features.data && final_slot >= 0) {
+            const auto h = dimension(parameters_.profile->config.text.hidden);
+            const auto m = roots_.normalized.ne[2];
+            auto scope   = execution_.workspace.scope();
+            auto full    = execution_.workspace.alloc(DType::BF16, {h, m});
+            {
+                auto mix_scope = execution_.workspace.scope();
+                ops::hc_mix(roots_.normalized, p.final_hc.mix, execution_.workspace, full, cuda_);
+            }
+            capture_final_feature(full);
+            for (std::size_t i = 0; i < columns.size(); ++i) {
+                const auto column = columns[i];
+                if (column < 0) continue;
+                auto dst = sample.slice(1, i, 1);
+                auto src = full.slice(1, column, 1);
+                copy_bytes_async({dst.data, dst.bytes(), dst.device},
+                                 {src.data, src.bytes(), src.device}, cuda_);
+            }
+            return;
+        }
         for (std::size_t i = 0; i < columns.size(); ++i) {
             const auto column = columns[i];
             if (column < 0) continue; // The member resumes at a cached frontier.
@@ -247,6 +281,7 @@ void TextRun::finish(Tensor sample, Tensor logits, std::span<const std::int32_t>
         execution_.parallel->gather(partition_.exchange(sample, 1), sample, cuda_);
     }
     sample = sample.slice(1, 0, partition_.columns);
+    capture_final_feature(sample);
     if (logits.data) {
         logits = logits.view({logits.ne[0], batch_.tokens * batch_.batch});
         project_head(sample, p.head, logits, execution_.workspace, cuda_);

@@ -6,10 +6,17 @@
 #include "models/qwen4/config.h"
 #include "ninfer/ops/qsa.h"
 #include "ninfer/ops/ple.h"
+#include "ninfer/ops/dmtp.h"
 
 namespace ninfer::models::qwen4 {
 struct QsaTailLayout {
     StateField raw_keys, first_rope;
+};
+
+struct DmtpStateLayout {
+    StateField swa_k, swa_v, swa_scales;
+    StateField full_k, full_v, full_scales;
+    LayoutRegion group;
 };
 
 struct StateLayout {
@@ -21,6 +28,7 @@ struct StateLayout {
     std::optional<StateField> conditioning;
     std::optional<QsaTailLayout> mtp_qsa;
     std::optional<CyclicKVCacheLayout> draft;
+    std::optional<DmtpStateLayout> dmtp;
 };
 
 [[nodiscard]] StateLayout plan_state_image(const Config&, const GdnConfig&,
@@ -47,6 +55,8 @@ public:
 
     [[nodiscard]] const CyclicKVCacheView& draft() const;
     [[nodiscard]] CyclicKVCacheLayerView draft_layer(std::uint32_t layer,
+                                                     const Tensor& offsets) const;
+    [[nodiscard]] ops::DmtpCacheLayerView dmtp_layer(std::uint32_t layer,
                                                      const Tensor& offsets) const;
 
 private:

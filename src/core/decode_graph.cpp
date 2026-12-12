@@ -203,6 +203,50 @@ DecodeGraphChild DecodeGraphDefinition::append_to(cudaStream_t stream) const {
     return child;
 }
 
+#if CUDART_VERSION >= 12040
+cudaGraphConditionalHandle
+DecodeGraphDefinition::create_conditional_handle(cudaStream_t stream, unsigned int default_value) {
+    cudaGraph_t parent                = active_capture(stream);
+    cudaGraphConditionalHandle handle = 0;
+    check_graph(cudaGraphConditionalHandleCreate(&handle, parent, default_value,
+                                                 cudaGraphCondAssignDefault),
+                "cudaGraphConditionalHandleCreate");
+    return handle;
+}
+
+DecodeGraphChild
+DecodeGraphDefinition::append_conditional_to(cudaStream_t stream,
+                                             cudaGraphConditionalHandle handle) const {
+    cudaStreamCaptureStatus status;
+    cudaGraph_t parent                  = nullptr;
+    const cudaGraphNode_t* dependencies = nullptr;
+    std::size_t count                   = 0;
+    check_graph(
+        cudaStreamGetCaptureInfo(stream, &status, nullptr, &parent, &dependencies, nullptr, &count),
+        "cudaStreamGetCaptureInfo");
+    if (!ready() || status != cudaStreamCaptureStatusActive)
+        throw std::logic_error(
+            "appending a conditional child requires a definition and active capture");
+    cudaGraphNodeParams params{};
+    params.type               = cudaGraphNodeTypeConditional;
+    params.conditional.handle = handle;
+    params.conditional.type   = cudaGraphCondTypeIf;
+    params.conditional.size   = 1;
+    DecodeGraphChild conditional;
+    check_graph(
+        cudaGraphAddNode(&conditional.node, parent, dependencies, nullptr, count, &params),
+        "cudaGraphAddNode(conditional)");
+    cudaGraphNode_t body_child = nullptr;
+    check_graph(cudaGraphAddChildGraphNode(&body_child, params.conditional.phGraph_out[0], nullptr,
+                                           0, graph_),
+                "cudaGraphAddChildGraphNode(conditional body)");
+    check_graph(cudaStreamUpdateCaptureDependencies(stream, &conditional.node, nullptr, 1,
+                                                    cudaStreamSetCaptureDependencies),
+                "cudaStreamUpdateCaptureDependencies");
+    return conditional;
+}
+#endif
+
 DecodeGraphCapture::DecodeGraphCapture(cudaStream_t stream) : stream_(stream) {
     check_graph(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal),
                 "cudaStreamBeginCapture");

@@ -8,6 +8,10 @@
 
 namespace ninfer::models::qwen4 {
 
+namespace execution {
+struct DmtpWeights;
+}
+
 class ResolvedLoadPlan;
 
 struct DevicePleTable {
@@ -55,6 +59,14 @@ public:
 
     [[nodiscard]] std::size_t metadata_bytes() const;
 
+    [[nodiscard]] const std::shared_ptr<const execution::DmtpWeights>& dmtp() const noexcept {
+        return dmtp_;
+    }
+
+    void set_dmtp(std::shared_ptr<const execution::DmtpWeights> weights) noexcept {
+        dmtp_ = std::move(weights);
+    }
+
 private:
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
@@ -70,6 +82,7 @@ private:
     std::vector<moe::ExpertDescription> expert_descriptions_;
     std::vector<WeightParent> local_parents_;
     std::vector<moe::ResidentExpertBank> local_banks_;
+    std::shared_ptr<const execution::DmtpWeights> dmtp_;
 };
 
 } // namespace ninfer::models::qwen4

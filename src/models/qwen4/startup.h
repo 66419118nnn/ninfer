@@ -58,6 +58,8 @@ private:
     std::shared_ptr<const execution::ModelProfile> disk_profile_, host_profile_, device_profile_;
     mutable std::shared_ptr<const ple::disk::Table> disk_table_;
     std::size_t host_table_bytes_ = 0, device_table_bytes_ = 0;
+    std::filesystem::path dmtp_path_;
+    std::size_t dmtp_weight_bytes_ = 0;
 };
 
 class ParallelStartup;

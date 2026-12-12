@@ -26,6 +26,8 @@ struct LoadOptions {
         return speculative == SpeculativeBackend::DSpark;
     }
 
+    [[nodiscard]] bool dmtp() const noexcept { return speculative == SpeculativeBackend::Dmtp; }
+
     [[nodiscard]] bool masked_draft() const noexcept { return dflash() || dflash2(); }
 
     [[nodiscard]] bool proposal_enabled() const noexcept {
@@ -45,6 +47,8 @@ struct LoadOptions {
             return "dflash2";
         case SpeculativeBackend::DSpark:
             return "dspark";
+        case SpeculativeBackend::Dmtp:
+            return "mtp";
         }
         return {};
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen4/execution/profile.h"
+#include "models/qwen4/execution/dmtp_weights.h"
 #include "models/qwen4/model.h"
 #include "models/common/moe/execution.h"
 #include "ninfer/ops/gated_residual.h"
@@ -105,6 +106,7 @@ public:
     TextParameters text;
     std::optional<MtpParameters> mtp;
     std::optional<DraftParameters> draft;
+    std::shared_ptr<const DmtpWeights> dmtp;
     std::optional<qwen::VisionParameters> vision;
 };
 } // namespace ninfer::models::qwen4::execution

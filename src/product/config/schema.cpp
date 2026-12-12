@@ -57,15 +57,19 @@ constexpr FieldSpec kFields[] = {
      Scope::Generation, ConfigurationUnit::Bytes},
     {Field::CostPresets, "context_cache.cost_presets", "--context-cost-presets", "", "FILE",
      "Context-cost JSON overrides; empty uses built-in defaults."},
-    {Field::SpecBackend, "speculative.backend", "--spec", "", "none|mtp|dflash|dflash2|dspark",
+    {Field::SpecBackend, "speculative.backend", "--spec", "", "none|mtp|dflash|dflash2|dspark|dmtp",
      "Speculative backend; none resets drafts, proposal head, and length policy."},
     {Field::DraftTokens, "speculative.draft_tokens", "--draft-tokens", "", "N",
-     "MTP: 1..5; DFlash/DFlash2: 1..15; DSpark: 1..7 (default 7); none: 0."},
+     "MTP: 1..5; DFlash/DFlash2: 1..15; DSpark/DMTP: 1..7 (default 7); none: 0."},
     {Field::ProposalHead, "speculative.proposal_head", "--proposal-head", "", "full|optimized",
      "Proposal head representation."},
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
      "default|adaptive|fixed", "Draft verification length policy; CLI fixed, serve adaptive.",
      Scope::Generation},
+    {Field::DmtpPath, "speculative.dmtp_path", "--dmtp-path", "", "DIR",
+     "DMTP sidecar safetensors directory (required for --spec dmtp)."},
+    {Field::DmtpEarlyExitTau, "speculative.dmtp_early_exit_tau", "--dmtp-early-exit-tau", "",
+     "F", "DMTP T1 confidence threshold for conditional-graph early-exit [0,1] (0.75)."},
     {Field::MediaCache, "media.cache_capacity", "--media-cache-capacity", "", "SIZE",
      "Retained media cache (1GiB); 0B disables reuse.", Scope::Generation,
      ConfigurationUnit::Bytes},
@@ -380,6 +384,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return real(value, command_line, 0, 2);
     case Field::TopP:
     case Field::MinP:
+    case Field::DmtpEarlyExitTau:
         return real(value, command_line, 0, 1);
     case Field::PresencePenalty:
     case Field::FrequencyPenalty:
@@ -393,7 +398,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::PlePlacement:
         return enumeration(value, {"auto", "host", "disk"});
     case Field::SpecBackend:
-        return enumeration(value, {"none", "mtp", "dflash", "dflash2", "dspark"});
+        return enumeration(value, {"none", "mtp", "dflash", "dflash2", "dspark", "dmtp"});
     case Field::ProposalHead:
         return enumeration(value, {"full", "optimized"});
     case Field::SpecLengthPolicy:
@@ -416,6 +421,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return text(value, true);
     case Field::ChatTemplate:
     case Field::CostPresets:
+    case Field::DmtpPath:
     case Field::ApiKey:
     case Field::ModelId:
     case Field::RequestJsonl:

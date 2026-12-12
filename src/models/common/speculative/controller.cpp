@@ -24,7 +24,8 @@ float logistic(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 float clamp_survival(float p) { return std::clamp(p, 0.02f, 0.98f); }
 
 bool inherits_prefix_survival(SpeculativeBackend backend) noexcept {
-    return is_masked_draft_backend(backend) || backend == SpeculativeBackend::DSpark;
+    return is_masked_draft_backend(backend) || backend == SpeculativeBackend::DSpark ||
+           backend == SpeculativeBackend::Dmtp;
 }
 
 constexpr auto kFreshBonus = [] {
@@ -659,7 +660,8 @@ narrow_after_proposal(SpeculativeBackend backend, std::uint32_t max_drafts,
             initial_plan.verify_drafts()[i] > confidence_stride)
             throw std::invalid_argument("proposal confidence stride or owner differs from plan");
 
-    if (backend == SpeculativeBackend::DFlash2) {
+    if (backend == SpeculativeBackend::DFlash2 || backend == SpeculativeBackend::Dmtp) {
+        const bool is_dmtp = backend == SpeculativeBackend::Dmtp;
         constexpr SequenceSpeculativeState fresh;
         std::vector<RoundMember> members;
         std::vector<std::uint32_t> extents;
@@ -677,6 +679,11 @@ narrow_after_proposal(SpeculativeBackend backend, std::uint32_t max_drafts,
             if (!resident_graph || !limit) {
                 double survival = 1.0;
                 std::uint32_t j = 0;
+                if (is_dmtp && limit > 0) {
+                    survival *= blend_live_confidence(
+                        history[0], live_draft_confidences[i * confidence_stride + 0]);
+                    j = 1;
+                }
                 for (; j < limit; ++j) {
                     survival *= blend_live_confidence(
                         history[j], live_draft_confidences[i * confidence_stride + j]);
@@ -706,6 +713,15 @@ narrow_after_proposal(SpeculativeBackend backend, std::uint32_t max_drafts,
             double survival      = 1.0;
             double expected_prev = 1.0;
             double cost_prev     = bucket_cost(prepared.front(), 0);
+            if (is_dmtp) {
+                kept     = 1;
+                survival = blend_live_confidence(
+                    history[0], live_draft_confidences[i * confidence_stride + 0]);
+                expected_prev = 1.0 + survival;
+                const auto w2 = std::ranges::find_if(
+                    prepared, [](const RoundRoute& r) { return r.width >= 2; });
+                if (w2 != prepared.end()) cost_prev = bucket_cost(*w2, 1);
+            }
             for (const auto& route : prepared) {
                 if (route.width <= 1 || route.width > initial.width) continue;
                 const auto cap = std::min(limit, route.verification_limit(backend));

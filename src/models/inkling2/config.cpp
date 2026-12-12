@@ -263,8 +263,8 @@ std::uint64_t VisionConfig::merge_width() const {
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     if (options.mtp()) throw ArtifactError("Inkling2 has no MTP component; use DSpark");
-    if (options.dflash() || options.dflash2())
-        throw ArtifactError("Inkling2 has no DFlash component; use DSpark");
+    if (options.dflash() || options.dflash2() || options.dmtp())
+        throw ArtifactError("Inkling2 has no DFlash/DMTP component; use DSpark");
     if (options.dspark() && options.proposal_head != ProposalHead::Full)
         throw ArtifactError("Inkling2 DSpark requires the full proposal head");
     try {

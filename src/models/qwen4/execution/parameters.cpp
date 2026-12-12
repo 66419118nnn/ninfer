@@ -162,6 +162,7 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.history(m.layer)};
     }
     if (w.draft) draft = p.draft(*w.draft);
+    dmtp = model.dmtp();
     if (w.vision) vision = qwen::prepare_vision(model.weight_data(), *w.vision);
 }
 } // namespace ninfer::models::qwen4::execution

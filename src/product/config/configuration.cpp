@@ -183,6 +183,14 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::SpecLengthPolicy:
             value = std::string(speculative_length_policy_name(e.speculative.length_policy));
             break;
+        case Field::DmtpPath:
+            if (e.speculative.backend != SpeculativeBackend::Dmtp) continue;
+            value = e.speculative.dmtp_path.string();
+            break;
+        case Field::DmtpEarlyExitTau:
+            if (e.speculative.backend != SpeculativeBackend::Dmtp) continue;
+            value = static_cast<double>(e.speculative.dmtp_early_exit_tau);
+            break;
         case Field::MediaCache:
             value = std::uint64_t{e.media_cache_bytes};
             break;

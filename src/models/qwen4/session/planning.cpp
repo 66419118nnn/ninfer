@@ -17,6 +17,8 @@ SessionPlan plan_session(const ExecutionPlan& execution) {
     plan.decode_routes = execution.decode_routes;
     if (execution.persistent.state.draft)
         plan.draft_context = execution.persistent.state.draft->group;
+    else if (execution.persistent.state.dmtp)
+        plan.draft_context = execution.persistent.state.dmtp->group;
     plan.decode_path         = execution.batches->graph_rows().empty() ? ExecutionPath::Eager
                                : execution.moe                         ? ExecutionPath::Mixed
                                                                        : ExecutionPath::Graph;

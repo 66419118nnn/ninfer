@@ -54,6 +54,12 @@ public:
 
     void capture(cudaStream_t stream, const std::function<void()>& body);
     [[nodiscard]] DecodeGraphChild append_to(cudaStream_t capturing_stream) const;
+#if CUDART_VERSION >= 12040
+    [[nodiscard]] static cudaGraphConditionalHandle
+    create_conditional_handle(cudaStream_t capturing_stream, unsigned int default_value = 0);
+    [[nodiscard]] DecodeGraphChild append_conditional_to(cudaStream_t capturing_stream,
+                                                         cudaGraphConditionalHandle handle) const;
+#endif
     [[nodiscard]] bool ready() const noexcept;
     void reset() noexcept;
 

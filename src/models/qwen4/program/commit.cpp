@@ -82,6 +82,7 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
     const auto conditioning = packed_tensor(*io.pending_conditioning, {channels, width, batch});
     auto aligned            = packed_tensor(mtp.alignment_conditioning, {channels, k, batch});
     if (width > 1) fold_main(width, batch, main, accepted);
+    if (parameters.dmtp) append_dmtp_context(main, accepted);
     const auto tail       = mtp_working_tail(0, batch);
     const auto key_width  = dimension(parameters.profile->config.text.qsa.index_key_width());
     const auto tail_width = dimension(parameters.profile->config.text.qsa.compression - 1);

@@ -192,13 +192,18 @@ std::uint64_t GdnConfig::conv_channels() const {
 }
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
-    if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2())
-        throw ArtifactError("Qwen4 supports MTP and DFlash2 speculation");
+    if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2() &&
+        !options.dmtp())
+        throw ArtifactError("Qwen4 supports MTP, DFlash2, and DMTP speculation");
     try {
         if (resolve_architecture(directory) != Architecture::Qwen4)
             throw ArtifactError("expected Qwen4 text architecture");
     } catch (const std::invalid_argument& e) { throw ArtifactError(e.what()); }
-    Config out{text_config(directory.component("text").config), {}, options.mtp()};
+    Config out{text_config(directory.component("text").config), {},
+               options.mtp() || options.dmtp(), {}, options.dmtp()};
+    if (out.dmtp && (out.text.hidden != 2048 || out.text.layers.size() != 40 ||
+                     out.text.hc.streams != 4 || out.text.hc.lowrank != 256))
+        throw ArtifactError("Qwen4 DMTP requires 40-layer H=2048 4-stream HC Qwen4 model");
     if (options.vision) out.vision = vision_config(companion(directory, "vision"), out.text.hidden);
     if (options.dflash2()) {
         out.draft = dflash::parse_config(directory.component("dflash2"),

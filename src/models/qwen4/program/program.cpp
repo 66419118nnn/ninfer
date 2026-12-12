@@ -29,6 +29,7 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
       resources(p, std::move(plan), d, observer), ple_driver(p, resources, d), draft_copied(d),
       draft_output(resources.plan.pinned_draft_bytes),
       narrow_confidences(resources.plan.pinned_narrow_confidence_bytes),
+      dmtp_tail_ran(resources.plan.pinned_dmtp_tail_bytes),
       shape(resources.plan.shape),
       prefill_timer(d), gpu_timer(d, shape.gpu_timing), compute_done(d), context_done(d),
       bindings(shape.max_concurrency), mtp_rows(shape.max_concurrency) {

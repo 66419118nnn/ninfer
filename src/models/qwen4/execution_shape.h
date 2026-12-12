@@ -16,6 +16,7 @@ struct ExecutionShape {
 
     SpeculativeBackend speculative = SpeculativeBackend::None;
     bool narrow_dflash_targets     = false;
+    float dmtp_early_exit_tau      = 0.0F;
 
     bool operator==(const ExecutionShape&) const = default;
 };

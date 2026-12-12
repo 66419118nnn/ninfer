@@ -32,6 +32,7 @@ using Fp8Activation4096Geometry  = Fp8ActivationGeometry<4096>;
 using Fp8Activation5120Geometry  = Fp8ActivationGeometry<5120>;
 using Fp8Activation6144Geometry  = Fp8ActivationGeometry<6144>;
 using Fp8Activation8192Geometry  = Fp8ActivationGeometry<8192>;
+using Fp8Activation10240Geometry = Fp8ActivationGeometry<10240>;
 using Fp8Activation17408Geometry = Fp8ActivationGeometry<17408>;
 using Fp8Activation20480Geometry = Fp8ActivationGeometry<20480>;
 

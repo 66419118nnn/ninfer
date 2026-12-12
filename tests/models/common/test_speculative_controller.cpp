@@ -622,6 +622,38 @@ void narrow_split_proposal() {
     const auto r_hard = narrow_resident(hard_step);
     require(r_hard.target_route.width == 2 && r_hard.verify_drafts == Extents{1},
             "resident DFlash2 failed to narrow to width 2 on low-confidence draft 1");
+
+    // Resident Graph DMTP: always verifies at least T1 (width >= 2), strictly causal at
+    // bucket boundaries {2, 4, 8}.
+    const std::array dmtp_widths{2U, 4U, 8U};
+    const Rounds dmtp_rounds({Backend::Dmtp, 7, 1, 256, 8, 0}, 1, dmtp_widths);
+    SpeculativeCostModel dmtp_model(dmtp_rounds.config);
+    std::vector<TimedCostAnchor> dmtp_anchors;
+    for (const auto [depth, target_ms] : std::array<std::pair<unsigned, double>, 4>{
+             {{0, 3.30}, {1, 3.35}, {3, 3.55}, {7, 4.20}}}) {
+        const auto plan = dmtp_rounds.plan({depth}, ExecutionPath::Graph);
+        dmtp_anchors.push_back({CostQuery::from_plan(Backend::Dmtp, plan, frontiers, 8192),
+                                (depth ? 1.15 : 0.0) + target_ms});
+    }
+    dmtp_model.fit(dmtp_anchors);
+    const auto dmtp_rows    = dmtp_rounds.inputs(1);
+    const auto dmtp_initial = dmtp_rounds.plan({7}, ExecutionPath::Graph);
+    const auto narrow_dmtp  = [&](const auto& confidences) {
+        return narrow_after_proposal(Backend::Dmtp, 7, 1, ExecutionPath::Graph, &dmtp_rounds.routes,
+                                     dmtp_model, dmtp_initial, dmtp_rows, confidences, 7, 8192);
+    };
+    const std::array<float, 7> dmtp_low{0.01f, 0.01f, nan, nan, nan, nan, nan};
+    const auto d_low = narrow_dmtp(dmtp_low);
+    require(d_low.target_route.width == 2 && d_low.verify_drafts == Extents{1},
+            "resident DMTP must always verify T1 (width >= 2)");
+    const std::array<float, 7> dmtp_mid{0.85f, 0.75f, 0.40f, 0.01f, nan, nan, nan};
+    const auto d_mid = narrow_dmtp(dmtp_mid);
+    require(d_mid.target_route.width == 4 && d_mid.verify_drafts == Extents{3},
+            "resident DMTP did not stop causally at width 4");
+    const std::array<float, 7> dmtp_high{0.95f, 0.95f, 0.95f, 0.95f, nan, nan, nan};
+    const auto d_high = narrow_dmtp(dmtp_high);
+    require(d_high.target_route.width == 8 && d_high.verify_drafts == Extents{7},
+            "resident DMTP failed to upgrade to width 8 on high-confidence burst");
 }
 
 void overconfident_rejection() {

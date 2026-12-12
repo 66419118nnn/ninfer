@@ -62,10 +62,14 @@ static_assert(SpeculativeLengthPolicy{} == SpeculativeLengthPolicy::Adaptive);
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
-    // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
-    std::uint32_t draft_tokens = 0;
-    ProposalHead proposal_head = ProposalHead::Full;
+    // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15; DSpark/DMTP 1..7 (query width K+1).
+    std::uint32_t draft_tokens            = 0;
+    ProposalHead proposal_head            = ProposalHead::Full;
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;
+    // External safetensors sidecar directory for DMTP (requires backend == Dmtp).
+    std::filesystem::path dmtp_path;
+    // DMTP T1 confidence threshold for CUDA conditional-graph early-exit [0, 1]; 0 disables early-exit.
+    float dmtp_early_exit_tau = 0.75F;
 };
 
 enum class StartupPhase : std::uint8_t {

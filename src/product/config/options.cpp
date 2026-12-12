@@ -253,6 +253,7 @@ void merge_layer(StartupPatch& merged, StartupPatch layer, EntryPoint entry) {
         assignment(merged, Field::DraftTokens)  = Assignment{std::uint64_t{0}, backend->source};
         assignment(merged, Field::ProposalHead) = Assignment{std::string("full"), backend->source};
         assignment(merged, Field::SpecLengthPolicy) = Assignment{DefaultValue{}, backend->source};
+        assignment(merged, Field::DmtpPath)         = Assignment{std::string{}, backend->source};
     }
     if (entry == EntryPoint::Cli) {
         if (assignment(layer, Field::Prompt) || assignment(layer, Field::Messages)) {
@@ -445,6 +446,12 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::SpecLengthPolicy:
             engine.speculative.length_policy = parse_speculative_length_policy(string());
             break;
+        case Field::DmtpPath:
+            engine.speculative.dmtp_path = path();
+            break;
+        case Field::DmtpEarlyExitTau:
+            engine.speculative.dmtp_early_exit_tau = real();
+            break;
         case Field::MediaCache:
             engine.media_cache_bytes = u64();
             break;
@@ -575,7 +582,8 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
     if (engine.artifact_path.empty())
         throw std::invalid_argument("model.path or a model artifact argument is required");
     if (applies_to(field_spec(Field::SpecBackend), entry)) {
-        if (engine.speculative.backend == SpeculativeBackend::DSpark &&
+        if ((engine.speculative.backend == SpeculativeBackend::DSpark ||
+             engine.speculative.backend == SpeculativeBackend::Dmtp) &&
             !assignment(merged, Field::DraftTokens)) {
             engine.speculative.draft_tokens = 7;
         }

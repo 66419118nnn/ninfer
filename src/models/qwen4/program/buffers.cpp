@@ -1,4 +1,5 @@
 #include "models/qwen4/program/buffers.h"
+#include "ninfer/ops/dmtp.h"
 #include "ninfer/ops/sampling.h"
 #include "models/common/vocabulary.h"
 #include "models/common/qwen/frontend/prepared_prompt.h"
@@ -114,10 +115,16 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     if (c.mtp) {
         auto& mtp         = out.mtp.emplace();
         mtp.previous_rope = tensor(DType::I32, {3, batch}, "previous anchor coordinates");
-        for (int step = 0; step < width - 1; ++step)
+        const int steps   = c.dmtp ? 1 : (width - 1);
+        for (int step = 0; step < steps; ++step)
             mtp.draft_steps.push_back(metadata(batch, {}, false));
         last_ingress =
             mtp.draft_steps.empty() ? mtp.previous_rope : mtp.draft_steps.back().record_offsets;
+    }
+    if (c.dmtp) {
+        auto& dm          = out.dmtp.emplace();
+        dm.early_exit_tau = tensor(DType::FP32, {1}, "DMTP early-exit tau");
+        last_ingress      = dm.early_exit_tau;
     }
     out.ingress = {
         out.anchors.region.offset,
@@ -197,8 +204,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     if (out.speculative) {
         auto& spec      = *out.speculative;
         spec.verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
-        spec.drafts     = c.draft ? tensor(DType::I32, {width - 1, batch}, "DFlash2 proposals")
-                                  : tensor(DType::I32, {batch, width - 1}, "MTP proposals");
+        spec.drafts = (c.draft || c.dmtp) ? tensor(DType::I32, {width - 1, batch}, "block proposals")
+                                          : tensor(DType::I32, {batch, width - 1}, "MTP proposals");
         out.gdn_records = plan_gdn_replay_records(
             b, {static_cast<std::int32_t>(c.text.gdn_layers), batch, width,
                 dimension(gdn.conv_channels()), dimension(gdn.key_heads),
@@ -216,6 +223,16 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         d.candidate_ids = tensor(DType::I32, {k, width - 1, batch}, "DFlash2 candidate IDs");
         d.proposal_q = tensor(DType::FP32, {k, width - 1, batch}, "DFlash2 proposal probabilities");
         d.window_count = tensor(DType::I32, {1}, "DFlash2 window length");
+    }
+    if (out.dmtp) {
+        auto& dm         = *out.dmtp;
+        dm.features      = tensor(DType::BF16, {ops::kDmtpTaps * hidden, positions},
+                                  "DMTP target features");
+        dm.candidate_ids = tensor(DType::I32, {16, width - 1, batch}, "DMTP candidate IDs");
+        dm.proposal_q    = tensor(DType::FP32, {16, width - 1, batch}, "DMTP proposal probabilities");
+        dm.t1_ids        = tensor(DType::I32, {batch}, "DMTP T1 IDs");
+        dm.t1_frontiers  = tensor(DType::I32, {batch}, "DMTP T1 frontiers");
+        dm.tail_ran      = tensor(DType::I32, {1}, "DMTP tail ran flag");
     }
     out.prefill_sample = tensor(
         DType::BF16, {hidden, scoring ? sequence.partition(dimension(chunk), 0).padded : batch},
@@ -251,7 +268,7 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         mtp.tail_key_offsets = tensor(DType::I64, {batch}, "MTP tail key offsets");
         mtp.tail_coordinate_offsets = tensor(DType::I64, {batch}, "MTP tail coordinate offsets");
         // Draft inputs borrow the anchor or the preceding contiguous proposal column.
-        for (int step = 0; step < width - 1; ++step) {
+        for (std::size_t step = 0; step < mtp.draft_steps.size(); ++step) {
             auto& ids = mtp.draft_steps[step].ids;
             ids       = step == 0 ? out.anchors : out.speculative->drafts;
             if (step) ids.region.offset += (step - 1) * batch * sizeof(TokenId);
@@ -375,6 +392,7 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
             if (!step) draft.ids = out.anchors;
         }
     }
+    if (out.dmtp) out.dmtp->early_exit_tau = plane(DType::FP32, {1});
     out.ingress = {backing.ingress.offset, layout.end() - backing.ingress.offset, 256};
     out.commit_destination_offsets = plane(DType::I64, {n});
     const auto commit_begin        = out.commit_destination_offsets.region.offset;

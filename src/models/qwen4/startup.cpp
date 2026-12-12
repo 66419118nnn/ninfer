@@ -1,4 +1,5 @@
 #include "models/qwen4/startup.h"
+#include "models/qwen4/execution/dmtp_weights.h"
 #include "core/nf4.h"
 #include "core/platform.h"
 #include "models/qwen4/ple/placement.h"
@@ -40,14 +41,19 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
                               resident.materialization().device_capacity_bytes +
                               definition_->ple_parameters().shards.size() * sizeof(Nf4Bf16Lut);
     }
+    if (definition_->config().dmtp) {
+        dmtp_path_         = options.speculative.dmtp_path;
+        dmtp_weight_bytes_ = execution::DmtpWeights::estimate_vram_bytes(
+            dmtp_path_, dimension(definition_->config().text.vocabulary));
+    }
     placements_.push_back({WeightPlacement::Resident,
-                           resident.materialization().device_capacity_bytes,
+                           resident.materialization().device_capacity_bytes + dmtp_weight_bytes_,
                            resident.materialization().host_capacity_bytes});
     offload_ = describe_moe_plan(*disk_profile_, options.moe);
     if (offload_) {
         const auto host = resolve_load(reader_, definition_, device, Device::cpu());
         placements_.push_back({WeightPlacement::HostExperts,
-                               host.materialization().device_capacity_bytes,
+                               host.materialization().device_capacity_bytes + dmtp_weight_bytes_,
                                host.materialization().host_capacity_bytes});
     }
 }
@@ -114,7 +120,10 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, const Ex
         plan.placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(), placement,
         placement == ple::Placement::Disk ? disk_table_ : nullptr);
     auto model = materialize_model(std::move(resolved), device, &observer);
-    profile    = plan.sequence.profile;
+    if (definition_->config().dmtp)
+        model->set_dmtp(execution::DmtpWeights::load(
+            dmtp_path_, dimension(definition_->config().text.vocabulary), device));
+    profile = plan.sequence.profile;
     return model;
 }
 
@@ -213,6 +222,7 @@ std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe
     if (const auto& draft = model.config().draft)
         facts["draft_context"] = {draft->num_hidden_layers, draft->sliding_window.value(),
                                   draft->target_layer_ids, draft->is_causal};
+    if (model.config().dmtp) facts["dmtp"] = true;
     auto& layers = facts["layers"] = Json::array();
     if (const auto& vision = model.config().vision)
         facts["vision"] = {vision->depth,

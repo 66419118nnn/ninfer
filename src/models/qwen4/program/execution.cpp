@@ -434,6 +434,7 @@ void RankProgramImpl::after_main() {
                              {value.data, value.bytes(), cuda.device()}, cuda);
         }
         if (parameters.mtp) align_packed_mtp();
+        if (parameters.dmtp) append_packed_dmtp_context(*f.packed);
         if (parameters.draft) {
             if (f.packed->ragged.num_seqs() == 1)
                 append_dflash_context(f.batch, f.batch.valid_columns, {f.tokens, f.tokens});
@@ -441,6 +442,7 @@ void RankProgramImpl::after_main() {
                 append_packed_dflash_context(*f.packed);
         }
     } else if (!f.verify && !speculative_decode) {
+        if (parameters.dmtp) append_dmtp_context(f.batch, f.batch.valid_columns);
         if (parameters.draft)
             append_dflash_context(f.batch, f.batch.valid_columns,
                                   {f.sequence ? f.tokens : 0, f.tokens});
