@@ -66,9 +66,19 @@ std::size_t linear_topk_workspace_capacity_bytes(QType type, int rows, int k, Li
 }
 
 void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain,
-                 LinearPolicy policy, Tensor& keys, MemoryArena& arena,
-                 CudaExecutionView execution) {
+                 LinearPolicy policy, Tensor& keys, MemoryArena& arena, CudaExecutionView execution,
+                 LinearTopKPenalty penalty) {
     validate(hidden, head, begin, domain, policy, keys, arena, execution);
+    if (penalty.configs != nullptr) {
+        if (penalty.steps_per_row < 1 || (hidden.ne[1] % penalty.steps_per_row) != 0 ||
+            !common::operand::aligned(penalty.configs, alignof(SamplingConfig))) {
+            throw std::invalid_argument("linear_topk keys: invalid penalty configuration");
+        }
+        const auto rows = static_cast<std::size_t>(hidden.ne[1] / penalty.steps_per_row);
+        common::operand::disjoint(
+            common::operand::range(penalty.configs, rows * sizeof(SamplingConfig), op),
+            common::operand::range(keys, op), op);
+    }
     const auto live = live_ranges(hidden, head, keys);
     common::operand::disjoint(live, op);
     if (begin >= domain) {
@@ -86,6 +96,12 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
         const auto check  = [&](const void* pointer, std::size_t bytes) {
             const auto range = common::operand::range(pointer, bytes, op);
             for (const auto operand : live) common::operand::disjoint(range, operand, op);
+            if (penalty.configs != nullptr) {
+                const auto rows = static_cast<std::size_t>(hidden.ne[1] / penalty.steps_per_row);
+                common::operand::disjoint(
+                    range,
+                    common::operand::range(penalty.configs, rows * sizeof(SamplingConfig), op), op);
+            }
         };
         const auto activation = tk::allocate_activation(arena, plan, columns, head.k);
         if (plan.a8) {
@@ -97,11 +113,14 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
         for (int row = 0; row < head.n; row += window) {
             const auto weight = detail::linear_topk_rows(head, row, std::min(window, head.n - row));
             auto row_scope    = arena.scope();
-            const auto work   = tk::allocate_window(arena, plan, weight.n, columns, activation);
-            const auto& candidates = work.candidates;
+            auto work         = tk::allocate_window(arena, plan, weight.n, columns, activation);
+            work.candidates.penalty       = penalty;
+            work.candidates.column_offset = first;
+            const auto& candidates        = work.candidates;
             for (const Tensor* tensor :
-                 {&candidates.partial_keys, &candidates.group_keys, &candidates.secondary_keys,
-                  &work.scores})
+                 std::initializer_list<const Tensor*>{&candidates.partial_keys,
+                                                      &candidates.group_keys,
+                                                      &candidates.secondary_keys, &work.scores})
                 check(tensor->data, tensor->bytes());
             plan.producer(x, weight, begin + row, domain, work, execution.stream());
             if (row)

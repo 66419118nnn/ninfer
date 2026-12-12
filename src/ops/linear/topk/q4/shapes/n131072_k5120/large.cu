@@ -10,7 +10,8 @@ void run(const Tensor& hidden, const Weight& head, const Tensor* map,
          const LinearTopKWorkspace& workspace, cudaStream_t stream) {
     const TopKHeadOutput out{static_cast<std::uint64_t*>(workspace.partial_keys.data),
                              map ? static_cast<const int*>(map->data) : nullptr,
-                             workspace.producer_groups, workspace.row_begin, kLinearTopKMappedRows};
+                             workspace.producer_groups, workspace.row_begin, kLinearTopKMappedRows,
+                             workspace.penalty, workspace.column_offset};
     launch_q4_a16_tma_prefetch<Schedule>(q4_linear_operands(hidden, head), out,
                                          TopKPanelEpilogue<64, true>{}, stream);
 }

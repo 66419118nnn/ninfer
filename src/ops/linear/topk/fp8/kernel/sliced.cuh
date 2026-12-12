@@ -23,7 +23,8 @@ __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_grouped_ksplit_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, std::int32_t valid_rows,
-    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns) {
+    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns,
+    LinearTopKPenalty penalty, std::int32_t column_offset) {
     constexpr int kTileK     = Schedule::kTileKPerWarp;
     constexpr int kWarps     = Schedule::kKWarps;
     constexpr int kRows      = Schedule::kBlockRows;
@@ -214,8 +215,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_groupe
             }
         }
         __syncthreads();
-        grouped_ksplit_topk_consume<Capacity, kTileCols, kWarps>(partial, topk, row_begin,
-                                                                 valid_rows, columns);
+        grouped_ksplit_topk_consume<Capacity, kTileCols, kWarps>(
+            partial, topk, row_begin, valid_rows, columns, penalty, column_offset);
     }
 
     grouped_ksplit_topk_publish(topk, partial_keys, producer_groups, columns);
@@ -231,7 +232,7 @@ void launch_fp8_topk_sliced(const Tensor& hidden, const Weight& head, const Tens
             static_cast<const std::uint8_t*>(head.qdata),
             static_cast<const __nv_bfloat16*>(head.scales), kLinearTopKFullValidRows,
             static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
-            hidden.ne[1]);
+            hidden.ne[1], workspace.penalty, workspace.column_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 

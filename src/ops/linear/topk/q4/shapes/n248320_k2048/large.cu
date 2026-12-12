@@ -16,7 +16,7 @@ void run(const Tensor& hidden, const Weight& head, const Tensor*,
          const LinearTopKWorkspace& workspace, cudaStream_t stream) {
     const TopKHeadOutput out{static_cast<std::uint64_t*>(workspace.partial_keys.data), nullptr,
                              workspace.producer_groups, workspace.row_begin,
-                             kLinearTopKFullValidRows};
+                             kLinearTopKFullValidRows, workspace.penalty, workspace.column_offset};
     launch_q4_a16_tma_prefetch<Schedule>(q4_linear_operands(hidden, head), out, Epilogue{}, stream);
 }
 } // namespace

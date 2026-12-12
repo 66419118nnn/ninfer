@@ -6,11 +6,15 @@ namespace ninfer::ops::detail::topk_keys {
 struct Output {
     std::uint64_t* keys;
     int groups, begin, domain;
+    LinearTopKPenalty penalty{};
+    int column_offset = 0;
 
-    __device__ std::uint64_t key(float score, int row, int physical_rows) const {
+    __device__ std::uint64_t key(float score, int row, int physical_rows, int token) const {
         if (row >= physical_rows) return 0;
         const auto id = begin + row;
-        return id < domain ? common::score_id_order_key(score, id) : 0;
+        if (id >= domain) return 0;
+        return common::score_id_order_key(
+            topk_apply_penalty(score, id, column_offset + token, penalty), id);
     }
 
     __device__ void publish(int group, int token, int rank, std::uint64_t value) const {
@@ -19,12 +23,13 @@ struct Output {
 
     // Sixteen-row producers publish all FP32 keys; the following merge selects.
     __device__ void store(int row, int token, float score) const {
-        publish(row / 16, token, row % 16, key(score, row, INT_MAX - begin));
+        publish(row / 16, token, row % 16, key(score, row, INT_MAX - begin, token));
     }
 };
 
 inline Output output(const LinearTopKWorkspace& w, int begin, int domain) {
-    return {static_cast<std::uint64_t*>(w.partial_keys.data), w.producer_groups, begin, domain};
+    return {static_cast<std::uint64_t*>(w.partial_keys.data), w.producer_groups, begin, domain,
+            w.penalty, w.column_offset};
 }
 
 struct SlicedEpilogue {

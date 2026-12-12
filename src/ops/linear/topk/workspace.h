@@ -2,6 +2,7 @@
 
 #include "core/layout.h"
 #include "core/weight.h"
+#include "ninfer/ops/linear_topk.h"
 #include <algorithm>
 #include <array>
 #include "ops/common/numeric/math.h"
@@ -69,7 +70,28 @@ struct LinearTopKWorkspace {
     std::int32_t secondary_groups = 0;
     std::int32_t columns          = 0;
     std::int32_t row_begin        = 0;
+    LinearTopKPenalty penalty{};
+    std::int32_t column_offset = 0;
 };
+
+#ifdef __CUDACC__
+__device__ __forceinline__ float topk_apply_penalty(float score, std::int32_t global_id,
+                                                    std::int32_t global_column,
+                                                    LinearTopKPenalty penalty) {
+    if (penalty.configs == nullptr) { return score; }
+    const auto& cfg = penalty.configs[global_column / penalty.steps_per_row];
+    if (cfg.token_counts == nullptr ||
+        (cfg.presence_penalty == 0.0f && cfg.frequency_penalty == 0.0f)) {
+        return score;
+    }
+    const int count = cfg.token_counts[global_id];
+    if (count > 0) { score -= cfg.presence_penalty; }
+    if (cfg.frequency_penalty != 0.0f) {
+        score -= cfg.frequency_penalty * static_cast<float>(count);
+    }
+    return score;
+}
+#endif
 
 template <class Allocator>
 LinearTopKWorkspace allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows,

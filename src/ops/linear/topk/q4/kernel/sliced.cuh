@@ -23,16 +23,22 @@ struct Q4TopKOutput {
     const std::int32_t* row_to_global_ids;
     std::int32_t producer_groups;
     std::int32_t valid_rows = kLinearTopKMappedRows;
+    LinearTopKPenalty penalty{};
+    std::int32_t column_offset = 0;
 
     __device__ __forceinline__ void store(int row, int token, float value) const {
         const int group = row / kLinearTopK;
         const int rank  = row % kLinearTopK;
         const std::int64_t offset =
             (static_cast<std::int64_t>(token) * producer_groups + group) * kLinearTopK + rank;
-        partial_keys[offset] = row < valid_rows
-                                   ? common::score_id_order_key(
-                                         value, row_to_global_ids ? row_to_global_ids[row] : row)
-                                   : 0;
+        if (row < valid_rows) {
+            const int global_id = row_to_global_ids ? row_to_global_ids[row] : row;
+            const float adjusted =
+                topk_apply_penalty(value, global_id, column_offset + token, penalty);
+            partial_keys[offset] = common::score_id_order_key(adjusted, global_id);
+        } else {
+            partial_keys[offset] = 0;
+        }
     }
 };
 
@@ -61,7 +67,7 @@ __global__ __launch_bounds__(256, 2) void q4_grouped_ksplit_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, const std::int32_t* __restrict__ row_to_global_ids,
     std::int32_t valid_rows, std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups,
-    int columns) {
+    int columns, LinearTopKPenalty penalty, std::int32_t column_offset) {
     constexpr int kWarps         = 8;
     constexpr int kThreads       = kWarps * 32;
     constexpr int kRowsPerWarp   = 16;
@@ -236,9 +242,11 @@ __global__ __launch_bounds__(256, 2) void q4_grouped_ksplit_topk_kernel(
             const int local_row = lane + i * 32;
             const int row       = cta_row0 + local_row;
             if (row < valid_rows) {
-                const int global_id = row_to_global_ids ? row_to_global_ids[row] : row;
-                keys[i] =
-                    common::score_id_order_key(reusable.epilogue.scores[local_row][col], global_id);
+                const int global_id  = row_to_global_ids ? row_to_global_ids[row] : row;
+                const float adjusted = topk_apply_penalty(
+                    reusable.epilogue.scores[local_row][col], global_id, column_offset + col,
+                    penalty);
+                keys[i] = common::score_id_order_key(adjusted, global_id);
             } else {
                 keys[i] = 0;
             }
@@ -264,7 +272,7 @@ __global__ __launch_bounds__(256, 2) void q4_grouped_k512_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, const std::int32_t* __restrict__ row_to_global_ids,
     std::int32_t valid_rows, std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups,
-    int columns) {
+    int columns, LinearTopKPenalty penalty, std::int32_t column_offset) {
     constexpr int kWarps         = 8;
     constexpr int kThreads       = kWarps * 32;
     constexpr int kMWarps        = 4;
@@ -447,9 +455,11 @@ __global__ __launch_bounds__(256, 2) void q4_grouped_k512_topk_kernel(
             const int local_row = lane + i * 32;
             const int row       = cta_row0 + local_row;
             if (row < valid_rows) {
-                const int global_id = row_to_global_ids ? row_to_global_ids[row] : row;
-                keys[i] =
-                    common::score_id_order_key(reusable.epilogue.scores[local_row][col], global_id);
+                const int global_id  = row_to_global_ids ? row_to_global_ids[row] : row;
+                const float adjusted = topk_apply_penalty(
+                    reusable.epilogue.scores[local_row][col], global_id, column_offset + col,
+                    penalty);
+                keys[i] = common::score_id_order_key(adjusted, global_id);
             } else {
                 keys[i] = 0;
             }
@@ -482,7 +492,7 @@ void launch_q4_topk_grouped(const Tensor& hidden, const Weight& head,
             static_cast<const std::uint8_t*>(head.scales),
             row_to_global_ids ? static_cast<const std::int32_t*>(row_to_global_ids->data) : nullptr,
             kValidRows, static_cast<std::uint64_t*>(workspace.partial_keys.data),
-            workspace.producer_groups, hidden.ne[1]);
+            workspace.producer_groups, hidden.ne[1], workspace.penalty, workspace.column_offset);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -504,7 +514,7 @@ void launch_q4_topk_grouped(const Tensor& hidden, const Weight& head,
         static_cast<const std::uint8_t*>(head.scales),
         row_to_global_ids ? static_cast<const std::int32_t*>(row_to_global_ids->data) : nullptr,
         kValidRows, static_cast<std::uint64_t*>(workspace.partial_keys.data),
-        workspace.producer_groups, hidden.ne[1]);
+        workspace.producer_groups, hidden.ne[1], workspace.penalty, workspace.column_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 

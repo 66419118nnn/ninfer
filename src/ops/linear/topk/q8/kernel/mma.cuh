@@ -67,7 +67,8 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK, kRowsPerProducer>::kThreads,
                                                     std::int32_t valid_rows,
                                                     std::uint64_t* __restrict__ partial_keys,
                                                     std::int32_t producer_groups,
-                                                    std::int32_t columns) {
+                                                    std::int32_t columns, LinearTopKPenalty penalty,
+                                                    std::int32_t column_offset) {
     constexpr int kKTiles      = kLinearTopKHidden / kBlockK;
     constexpr int kBlockRows   = 64;
     constexpr int kRowTiles    = kRowsPerProducer / kBlockRows;
@@ -276,8 +277,10 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK, kRowsPerProducer>::kThreads,
                 const int local_row = reducer_lane * 2 + item;
                 const int row       = row_begin + local_row;
                 if (row < valid_rows) {
-                    keys[item] = common::score_id_order_key(
-                        reusable.reduction.scores[column][local_row], row);
+                    const float adjusted = topk_apply_penalty(
+                        reusable.reduction.scores[column][local_row], row,
+                        column_offset + column_begin + column, penalty);
+                    keys[item] = common::score_id_order_key(adjusted, row);
                 }
             }
             if constexpr (kRowsPerProducer > 64) {

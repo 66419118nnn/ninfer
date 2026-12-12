@@ -26,6 +26,8 @@ void validate_topk_head(const Weight& head, LinearTopKProfile profile, const Ten
 void validate_topk_storage(const Weight& head, const Tensor& hidden, const Tensor& ids,
                            const Tensor& scores, const Tensor* id_map,
                            const LinearTopKWorkspace& scratch, const Tensor& accumulated);
+void validate_topk_penalty(LinearTopKPenalty penalty, std::int32_t total_columns,
+                           const Tensor& ids, const Tensor& scores);
 void launch_linear_topk_merge(const LinearTopKWorkspace&, Tensor& ids, Tensor& scores,
                               cudaStream_t);
 LinearTopKPlan select_topk_q8_n248320_k5120_large();

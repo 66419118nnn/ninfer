@@ -163,13 +163,7 @@ struct GatheredSelectorFixture {
             c.temperature       = mode == 0 || (mode == 2 && b % 2) ? 0.F
                                   : pattern == Pattern::Precision   ? 1.e-6F
                                                                     : .8F;
-            c.seed              = 0xa55a123400ULL + b * 7919 + generation * 31;
-            c.top_k             = 1;
-            c.top_p             = .001F;
-            c.min_p             = .99F;
-            c.presence_penalty  = 100;
-            c.frequency_penalty = 200;
-            c.token_counts      = reinterpret_cast<const int*>(std::uintptr_t(0x1234));
+            c.seed = 0xa55a123400ULL + b * 7919 + generation * 31;
             c.mask = {reinterpret_cast<const std::uint32_t*>(std::uintptr_t(0x4320)), 0};
         }
         configs.copy_from_host(sampling.data(), sampling.size() * sizeof(ops::SamplingConfig));

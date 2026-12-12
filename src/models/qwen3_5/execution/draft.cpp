@@ -352,19 +352,20 @@ void propose_dflash2_batch(DraftExecutionView& execution, const DraftInputs& inp
             candidates.view({dimension(config.dflash2->selector_top_k), mask_columns});
         Tensor scores =
             work.alloc(DType::FP32, {dimension(config.dflash2->selector_top_k), mask_columns});
+        const ops::LinearTopKPenalty penalty{inputs.sampling, g};
         if (execution.proposal_head == ProposalHead::Full) {
             ops::linear_topk(hidden, execution.parameters.draft->output_head.weight,
                              dimension(execution.parameters.profile->public_tokens), ids_flat,
-                             scores, work, cuda);
+                             scores, work, cuda, penalty);
         } else {
             const auto& head = *execution.parameters.proposal;
             if (head.token_ids) {
                 ops::linear_topk(hidden, head.head.weight, *head.token_ids, ids_flat, scores, work,
-                                 cuda);
+                                 cuda, penalty);
             } else {
                 ops::linear_topk(hidden, head.head.weight,
                                  dimension(execution.parameters.profile->public_tokens), ids_flat,
-                                 scores, work, cuda);
+                                 scores, work, cuda, penalty);
             }
         }
         Tensor projected =

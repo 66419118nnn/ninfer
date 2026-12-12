@@ -141,6 +141,21 @@ void validate_topk_head(const Weight& head, LinearTopKProfile profile, const Ten
     }
 }
 
+void validate_topk_penalty(LinearTopKPenalty penalty, std::int32_t total_columns,
+                           const Tensor& ids, const Tensor& scores) {
+    if (penalty.configs == nullptr) { return; }
+    if (penalty.steps_per_row < 1 || (total_columns % penalty.steps_per_row) != 0 ||
+        !common::operand::aligned(penalty.configs, alignof(SamplingConfig))) {
+        throw std::invalid_argument("linear_topk: invalid penalty configuration");
+    }
+    const auto rows         = static_cast<std::size_t>(total_columns / penalty.steps_per_row);
+    const auto config_bytes = rows * sizeof(SamplingConfig);
+    if (overlaps(penalty.configs, config_bytes, ids.data, ids.bytes()) ||
+        overlaps(penalty.configs, config_bytes, scores.data, scores.bytes())) {
+        throw std::invalid_argument("linear_topk: penalty configs overlap outputs");
+    }
+}
+
 void validate_topk_storage(const Weight& head, const Tensor& hidden, const Tensor& ids,
                            const Tensor& scores, const Tensor* id_map,
                            const LinearTopKWorkspace& scratch, const Tensor& accumulated) {
@@ -148,6 +163,19 @@ void validate_topk_storage(const Weight& head, const Tensor& hidden, const Tenso
         (overlaps(hidden, *id_map) || overlaps(ids, *id_map) || overlaps(scores, *id_map)))
         throw std::invalid_argument("linear_topk: id map overlaps input or output");
     require_scratch_nonoverlap(hidden, ids, scores, id_map, scratch, accumulated);
+    if (scratch.penalty.configs != nullptr) {
+        const auto rows = static_cast<std::size_t>(
+            (scratch.column_offset + scratch.columns + scratch.penalty.steps_per_row - 1) /
+            scratch.penalty.steps_per_row);
+        const auto config_bytes = rows * sizeof(SamplingConfig);
+        const Tensor* work[]{&scratch.partial_keys, &scratch.group_keys, &scratch.secondary_keys,
+                             &accumulated};
+        for (const Tensor* rhs : work) {
+            if (overlaps(scratch.penalty.configs, config_bytes, rhs->data, rhs->bytes())) {
+                throw std::invalid_argument("linear_topk: penalty configs overlap workspace");
+            }
+        }
+    }
     require_no_weight_overlap(head, hidden, ids, scores, id_map, scratch, accumulated);
 }
 } // namespace ninfer::ops::detail

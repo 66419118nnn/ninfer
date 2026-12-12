@@ -123,9 +123,10 @@ struct alignas(16) SelectorShared {
     typename Codebook::StagedSuccessors successors;
     alignas(16) float product[kRank];
     float edge[kCandidates];
+    float prob_scratch[kCandidates];
+    int chosen_drafts[15];
     int predecessor, base_position;
-    float temperature;
-    unsigned long long seed;
+    SamplingConfig config;
     int ids[kCandidates];
     float unary[kCandidates];
 };
@@ -157,11 +158,48 @@ __device__ void merge_current(const DeviceArgs<Codebook>& a, std::int64_t column
     }
 }
 
+__device__ __forceinline__ float apply_round_draft_penalty_delta(float edge, int cid, int step,
+                                                                 const int* chosen_drafts,
+                                                                 const SamplingConfig& cfg) {
+    if (step == 0 || cid == INT_MAX || !isfinite(edge) ||
+        (cfg.presence_penalty == 0.0f && cfg.frequency_penalty == 0.0f)) {
+        return edge;
+    }
+    int overlay = 0;
+    for (int j = 0; j < step; ++j) {
+        if (chosen_drafts[j] == cid) { ++overlay; }
+    }
+    if (overlay == 0) { return edge; }
+    if (cfg.presence_penalty != 0.0f) {
+        const int committed = cfg.token_counts ? cfg.token_counts[cid] : 0;
+        if (committed == 0) { edge -= cfg.presence_penalty; }
+    }
+    if (cfg.frequency_penalty != 0.0f) {
+        edge -= cfg.frequency_penalty * static_cast<float>(overlay);
+    }
+    return edge;
+}
+
+__device__ __forceinline__ std::uint64_t bitonic_sort16_desc(std::uint64_t key, int lane) {
+#pragma unroll
+    for (int size = 2; size <= kCandidates; size <<= 1) {
+        const bool dir = (lane & size) == 0;
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const auto other    = __shfl_xor_sync(kFullWarpMask, key, stride);
+            const bool want_max = ((lane & stride) == 0) == dir;
+            key = want_max ? (key > other ? key : other) : (key < other ? key : other);
+        }
+    }
+    return key;
+}
+
 // The probabilities written here are the same FP32 values consumed by the draw.
-__device__ int draw_rank(float edge, float temperature, unsigned long long seed, int position,
-                         float* q, float* confidence) {
-    const int lane      = threadIdx.x & 31;
-    const float maximum = warp_max(edge);
+__device__ int draw_rank(float edge, const SamplingConfig& cfg, int position, float* q,
+                         float* confidence, float* prob_scratch) {
+    const int lane          = threadIdx.x & 31;
+    const float temperature = cfg.temperature;
+    const float maximum     = warp_max(edge);
     if (temperature <= 0.0F) {
         if (confidence) {
             const float weight = isfinite(edge) ? __expf(edge - maximum) : 0.0f;
@@ -178,10 +216,52 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
         lane < kCandidates ? __expf(scaled_score_difference(edge, maximum, temperature)) : 0.0f;
     const float mass = warp_sum(weight);
     if (confidence && lane == 0) *confidence = 1.0f / mass;
-    const float probability = weight / mass;
+    const bool truncate =
+        (cfg.top_k > 0 && cfg.top_k < kCandidates) || cfg.min_p > 0.0f || cfg.top_p < 1.0f;
+    float probability = 0.0f;
+    if (!truncate) {
+        probability = weight / mass;
+    } else {
+        const std::uint64_t raw_key =
+            (lane < kCandidates && isfinite(edge)) ? score_id_order_key(edge, lane) : 0ULL;
+        const std::uint64_t sorted_key = bitonic_sort16_desc(raw_key, lane);
+        const int cap = (cfg.top_k > 0 && cfg.top_k < kCandidates) ? cfg.top_k : kCandidates;
+        const float sorted_edge = (lane < kCandidates && sorted_key != 0ULL)
+                                      ? score_from_order_key(sorted_key)
+                                      : -CUDART_INF_F;
+        const float w_sorted =
+            (lane < cap && sorted_key != 0ULL)
+                ? __expf(scaled_score_difference(sorted_edge, maximum, temperature))
+                : 0.0f;
+        const float top_k_sum = warp_sum(lane < kCandidates ? w_sorted : 0.0f);
+        float cum_sorted      = lane < kCandidates ? w_sorted : 0.0f;
+#pragma unroll
+        for (int offset = 1; offset < kCandidates; offset *= 2) {
+            const float prev = __shfl_up_sync(kFullWarpMask, cum_sorted, offset);
+            if (lane >= offset && lane < kCandidates) cum_sorted += prev;
+        }
+        const float shifted_cum = __shfl_up_sync(kFullWarpMask, cum_sorted, 1);
+        const float prev_cum    = (lane > 0 && lane < kCandidates) ? shifted_cum : 0.0f;
+        const bool pass_min_p   = (lane == 0) || !(cfg.min_p > 0.0f && w_sorted < cfg.min_p);
+        const bool top_p_active = cfg.top_p < 1.0f;
+        const float top_p_goal  = cfg.top_p * top_k_sum;
+        const bool keep =
+            (lane < cap && sorted_key != 0ULL) &&
+            (lane == 0 || (pass_min_p && !(top_p_active && prev_cum >= top_p_goal)));
+        const float kept_w      = keep ? w_sorted : 0.0f;
+        const float ssum        = warp_sum(lane < kCandidates ? kept_w : 0.0f);
+        const float sorted_prob = keep ? (kept_w / ssum) : 0.0f;
+        if (lane < kCandidates) prob_scratch[lane] = 0.0f;
+        __syncwarp();
+        if (lane < kCandidates && sorted_key != 0ULL) {
+            prob_scratch[id_from_order_key(sorted_key)] = sorted_prob;
+        }
+        __syncwarp();
+        probability = lane < kCandidates ? prob_scratch[lane] : 0.0f;
+    }
     if (lane < kCandidates) q[lane] = probability;
     float uniform =
-        lane == 0 ? sampling_uniform(seed, position, kSamplePurposeDFlash2Proposal, 0U) : 0.0F;
+        lane == 0 ? sampling_uniform(cfg.seed, position, kSamplePurposeDFlash2Proposal, 0U) : 0.0F;
     uniform          = __shfl_sync(kFullWarpMask, uniform, 0);
     float cumulative = probability;
 #pragma unroll
@@ -270,8 +350,7 @@ __device__ void walk_path(const DeviceArgs<Codebook>& a, SelectorShared<Codebook
     if (tid == 0) {
         shared.predecessor   = a.anchors[batch];
         shared.base_position = a.positions[batch];
-        shared.temperature   = a.configs[batch].temperature;
-        shared.seed          = a.configs[batch].seed;
+        shared.config        = a.configs[batch];
     }
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
@@ -281,14 +360,20 @@ __device__ void walk_path(const DeviceArgs<Codebook>& a, SelectorShared<Codebook
             Gathered ? all_unary + step * kCandidates : a.unary + column * kCandidates;
         score_row<Gathered, Warps>(a, column, shared, ids, unary);
         if (warp == 0) {
-            const float edge   = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
-            const int selected = draw_rank(edge, shared.temperature, shared.seed,
-                                           shared.base_position + step, a.q + column * kCandidates,
-                                           a.confidence ? a.confidence + column : nullptr);
+            const int cid        = lane < kCandidates ? ids[lane] : INT_MAX;
+            const float raw_edge = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
+            const float edge = apply_round_draft_penalty_delta(raw_edge, cid, step,
+                                                               shared.chosen_drafts, shared.config);
+            const int selected = draw_rank(edge, shared.config, shared.base_position + step,
+                                           a.q + column * kCandidates,
+                                           a.confidence ? a.confidence + column : nullptr,
+                                           shared.prob_scratch);
             if (lane == 0) {
-                shared.predecessor = ids[selected];
-                a.drafts[column]   = shared.predecessor;
+                shared.predecessor         = ids[selected];
+                shared.chosen_drafts[step] = shared.predecessor;
+                a.drafts[column]           = shared.predecessor;
             }
+            __syncwarp();
         }
     }
 }
@@ -360,24 +445,32 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(
         clear_row(a, batch);
         return;
     }
-    const auto seed         = a.configs[batch].seed;
-    const float temperature = a.configs[batch].temperature;
-    const int position      = a.positions[batch];
-    int predecessor_rank    = 0;
+    __shared__ int chosen_drafts[15];
+    __shared__ float prob_scratch[kCandidates];
+    const SamplingConfig cfg = a.configs[batch];
+    const int position       = a.positions[batch];
+    int predecessor_rank     = 0;
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
         const auto column = std::int64_t(batch) * a.steps + step;
-        const float edge =
+        const int cid     = lane < kCandidates ? a.ids[column * kCandidates + lane] : INT_MAX;
+        const float raw_edge =
             lane < kCandidates
                 ? edges[(static_cast<std::int64_t>(column) * kCandidates + predecessor_rank) *
                             kCandidates +
                         lane]
                 : -CUDART_INF_F;
-        int selected =
-            draw_rank(edge, temperature, seed, position + step, a.q + column * kCandidates,
-                      a.confidence ? a.confidence + column : nullptr);
+        const float edge =
+            apply_round_draft_penalty_delta(raw_edge, cid, step, chosen_drafts, cfg);
+        int selected = draw_rank(edge, cfg, position + step, a.q + column * kCandidates,
+                                 a.confidence ? a.confidence + column : nullptr, prob_scratch);
         predecessor_rank = selected;
-        if (lane == 0) a.drafts[column] = a.ids[column * kCandidates + selected];
+        if (lane == 0) {
+            const int draft_id  = a.ids[column * kCandidates + selected];
+            chosen_drafts[step] = draft_id;
+            a.drafts[column]    = draft_id;
+        }
+        __syncwarp();
     }
 }
 

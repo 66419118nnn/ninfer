@@ -33,14 +33,22 @@ candidate_selector_path_workspace_capacity_bytes(CandidateSelectorInput input,
  *   edge[c] = unary_scores[c,i,b]
  *           + sum_r predecessor_codebook[r,predecessor]
  *                   * projected_hidden[r,i,b]
- *                   * successor_codebook[r,candidate_ids[c,i,b]].
+ *                   * successor_codebook[r,candidate_ids[c,i,b]]
+ *           - round_penalty_delta(candidate_ids[c,i,b], drafts[0:i,b], configs[b]),
+ *
+ * where unary_scores already incorporates committed token_counts penalties when produced by
+ * penalized linear_topk, and round_penalty_delta subtracts frequency_penalty * overlay (with
+ * overlay = count of candidate_ids[c,i,b] in drafts[0:i,b]) plus presence_penalty when
+ * overlay > 0 and committed token_counts[id] == 0 (or token_counts is null).
  *
  * A row with configs[b].temperature<=0 selects the lowest candidate rank attaining max(edge) and
- * writes its exact one-hot distribution. A positive-temperature row writes the FP32 softmax of
- * edge/temperature, then draws a candidate with counter key
+ * writes its exact one-hot distribution. A positive-temperature row computes FP32 softmax weights
+ * of edge/temperature, applies top_k (capped at 16), min_p, and top_p truncation in descending
+ * edge order (ties broken by lower candidate rank), renormalizes the surviving support into
+ * proposal_q, and draws a candidate with counter key
  * (configs[b].seed,base_positions[b]+i,kSamplePurposeDFlash2Proposal). The selected global id is
- * written to drafts[i,b] and becomes the next predecessor. The Op ignores all other
- * SamplingConfig fields and never updates token_counts.
+ * written to drafts[i,b] and becomes the next predecessor. SamplingConfig.mask is ignored and
+ * token_counts is read-only and never modified.
  *
  * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. Both outputs are
  * completely overwritten. Inputs, outputs, codebooks, and the config array must be pairwise
@@ -67,9 +75,10 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
  * candidate_ids is completely overwritten I32 [16,K,B], ordered by score descending and then
  * global ID ascending. Missing entries are INT_MAX and have exact zero proposal_q. The selected
  * draft always has positive q. The two ranks supply identical global inputs, seed and logical
- * positions; the Op has no rank-dependent random key. Config fields other than temperature/seed
- * remain ignored. Anchors are valid IDs. All other operands, ownership, storage and effects follow
- * the separate-input form. Merge is part of path execution, with no standalone merge allocation.
+ * positions; the Op has no rank-dependent random key. SamplingConfig.mask remains ignored and
+ * token_counts is read-only. Anchors are valid IDs. All other operands, ownership, storage and
+ * effects follow the separate-input form. Merge is part of path execution, with no standalone
+ * merge allocation.
  * Inactive rows also write zero candidate_ids; their gathered keys and anchors are not read.
  */
 void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,

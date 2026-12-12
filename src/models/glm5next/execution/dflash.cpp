@@ -161,7 +161,8 @@ void DFlashRun::finish() {
     auto v      = workspace::draft_finish(arena, profile, d, b);
     ops::rmsnorm_pack_tail(residual_, p.final_norm, c.rms_norm_eps, v.hidden, cuda_);
     ops::linear_topk(v.hidden, p.head.weight, profile.local.vocabulary.begin, profile.public_tokens,
-                     p.head.policy, v.keys, arena, cuda_);
+                     p.head.policy, v.keys, arena, cuda_,
+                     ops::LinearTopKPenalty{inputs_.sampling, d});
     auto projected = v.projected.view({v.projected.ne[0], d * b});
     ops::linear(v.hidden, p.selector.weight, projected, p.selector.policy, arena, cuda_);
     execution_.parallel.gather(v.keys, v.gathered, cuda_);

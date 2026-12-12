@@ -669,6 +669,146 @@ int run_full2048(QType qtype, std::span<const std::size_t> selected) {
                                                 "full 2048 hidden");
     return failures;
 }
+
+int run_full2048_penalty(QType qtype) {
+    // Exercise sliced (T=12), mma (T=36), and large TMA panel epilogue (T=132) with steps_per_row=4.
+    constexpr std::array<int, 3> kColumns{12, 36, 132};
+    constexpr int kStepsPerRow = 4;
+    const int max_columns      = kColumns.back();
+    const int max_batch        = max_columns / kStepsPerRow;
+    auto fixture               = qtype == QType::FP8_E4M3FN_ROW_BF16
+                                     ? make_fp8(kFull2048Width)
+                                     : make_rowsplit(qtype, kFullRows, kFull2048Width);
+    std::vector<std::vector<double>> weights;
+    weights.reserve(kFullWinnerRows.size());
+    for (std::size_t i = 0; i < kFullWinnerRows.size(); ++i) {
+        weights.push_back(write_full2048_row(fixture, std::span(&kFullWinnerRows[i], 1),
+                                             static_cast<int>(i + 1), static_cast<int>(i + 2)));
+    }
+    std::vector<int> zero_rows;
+    for (int row = 0; zero_rows.size() < kTopK; ++row) {
+        if (std::find(kFullWinnerRows.begin(), kFullWinnerRows.end(), row) == kFullWinnerRows.end())
+            zero_rows.push_back(row);
+    }
+    std::vector<std::uint16_t> input(static_cast<std::size_t>(kFull2048Width) * max_columns);
+    for (int col = 0; col < max_columns; ++col) {
+        const auto offset = static_cast<std::size_t>(col) * kFull2048Width;
+        for (int k = 0; k < kFull2048Width; ++k) {
+            const int sample  = (col * 17 + k * 7 + (col + 5) * (k / 16)) % 23 + 2;
+            input[offset + k] = f32_to_bf16(sample / 32.0F);
+        }
+    }
+
+    // Penalize half of the planted winners heavily so other rows overtake them cleanly.
+    std::vector<int> host_counts(kValidRows, 0);
+    for (std::size_t i = 0; i < kFullWinnerRows.size(); i += 2) {
+        host_counts[kFullWinnerRows[i]] = static_cast<int>((i % 4) + 1);
+    }
+    auto counts_dev = to_device(host_counts);
+
+    std::vector<ops::SamplingConfig> configs(max_batch);
+    for (int b = 0; b < max_batch; ++b) {
+        if (b % 4 == 0) {
+            configs[b].presence_penalty  = 60.0f;
+            configs[b].frequency_penalty = 20.0f;
+            configs[b].token_counts      = static_cast<const int*>(counts_dev.data());
+        } else if (b % 4 == 1) {
+            configs[b].presence_penalty  = 120.0f;
+            configs[b].frequency_penalty = 0.0f;
+            configs[b].token_counts      = static_cast<const int*>(counts_dev.data());
+        } else if (b % 4 == 2) {
+            configs[b].presence_penalty  = 0.0f;
+            configs[b].frequency_penalty = 50.0f;
+            configs[b].token_counts      = static_cast<const int*>(counts_dev.data());
+        } else {
+            configs[b].presence_penalty  = 40.0f;
+            configs[b].frequency_penalty = 30.0f;
+            configs[b].token_counts      = nullptr; // null counts -> no penalty
+        }
+    }
+    auto cfg_dev       = to_device(configs);
+    const auto* cfgs   = static_cast<const ops::SamplingConfig*>(cfg_dev.data());
+    auto hidden        = to_device(input);
+    const auto cuda    = cuda_environment().default_execution;
+    int failures       = 0;
+
+    for (const int columns : kColumns) {
+        const auto exact = ops::linear_topk_workspace_capacity_bytes(
+            qtype, kFullRows, kFull2048Width, columns, columns);
+        const auto count = static_cast<std::size_t>(columns) * kTopK;
+        GuardedDeviceBuffer ids(count * sizeof(int)), scores(count * sizeof(float)), scratch(exact);
+        const Tensor x(hidden.span(), DType::BF16, {kFull2048Width, columns});
+        Tensor out_ids(ids.span(), DType::I32, {kTopK, columns});
+        Tensor out_scores(scores.span(), DType::FP32, {kTopK, columns});
+        MemoryArena workspace(scratch.span());
+
+        if (columns == kColumns.front()) {
+            failures += expect_invalid_topk("penalty steps_per_row <= 0", [&] {
+                ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace,
+                                 cuda, ops::LinearTopKPenalty{cfgs, 0});
+            });
+            failures += expect_invalid_topk("penalty columns not divisible by steps_per_row", [&] {
+                ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace,
+                                 cuda, ops::LinearTopKPenalty{cfgs, 5});
+            });
+            failures += expect_invalid_topk("penalty configs overlapping output ids", [&] {
+                ops::linear_topk(
+                    x, fixture.weight, kValidRows, out_ids, out_scores, workspace, cuda,
+                    ops::LinearTopKPenalty{
+                        reinterpret_cast<const ops::SamplingConfig*>(out_ids.data), kStepsPerRow});
+            });
+        }
+
+        ops::linear_topk(x, fixture.weight, kValidRows, out_ids, out_scores, workspace, cuda,
+                         ops::LinearTopKPenalty{cfgs, kStepsPerRow});
+        cuda_synchronize();
+
+        const auto got_ids    = from_device<int>(ids.data(), count);
+        const auto got_scores = from_device<float>(scores.data(), count);
+        std::vector<double> expected_scores(count);
+        const auto label = std::string(linear_suite::format_name(qtype)) +
+                           " penalty K=2048 T=" + std::to_string(columns);
+        for (int col = 0; col < columns; ++col) {
+            const auto& cfg   = configs[col / kStepsPerRow];
+            const auto offset = static_cast<std::size_t>(col) * kFull2048Width;
+            std::vector<std::pair<double, int>> cands;
+            cands.reserve(kFullWinnerRows.size() + zero_rows.size());
+            for (const int row : zero_rows) cands.emplace_back(0.0, row);
+            for (std::size_t idx = 0; idx < kFullWinnerRows.size(); ++idx) {
+                const int row = kFullWinnerRows[idx];
+                double score  = 0.0;
+                for (int k = 0; k < kFull2048Width; ++k)
+                    score += weights[idx][k] * bf16_to_f32(input[offset + k]);
+                if (cfg.token_counts != nullptr) {
+                    const int c = host_counts[row];
+                    if (c > 0) score -= cfg.presence_penalty;
+                    score -= cfg.frequency_penalty * static_cast<double>(c);
+                }
+                cands.push_back({score, row});
+            }
+            std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            for (int r = 0; r < kTopK; ++r) {
+                const std::size_t pos = static_cast<std::size_t>(col) * kTopK + r;
+                if (got_ids[pos] != cands[r].second) {
+                    std::cerr << label << " col=" << col << " rank=" << r << " id=" << got_ids[pos]
+                              << " expected=" << cands[r].second << '\n';
+                    ++failures;
+                }
+                expected_scores[pos] = cands[r].first;
+            }
+        }
+        failures +=
+            verify_reduction(label, std::vector<double>(got_scores.begin(), got_scores.end()),
+                             expected_scores, kA16ScoreCriterion);
+        failures += ids.verify_guards(label + " ids") + scores.verify_guards(label + " scores") +
+                    scratch.verify_guards(label + " scratch");
+    }
+    failures += verify_exact("linear_topk preserves token counts",
+                             from_device<int>(counts_dev.data(), host_counts.size()), host_counts);
+    return failures;
+}
 #endif
 
 } // namespace
@@ -691,6 +831,10 @@ int main(int argc, char** argv) {
         }
         suite.add(std::move(cases),
                   [qtype](auto selected, auto) { return run_full2048(qtype, selected); });
+        suite.add({linear_suite::make_case(linear_suite::format_name(qtype), kFullRows,
+                                           kFull2048Width, 132, ops::LinearPolicy::A16Only,
+                                           linear_suite::Execution::Eager, "penalty/ranked")},
+                  [qtype](auto, auto) { return run_full2048_penalty(qtype); });
     }
 #endif
     const Profile profiles[]{

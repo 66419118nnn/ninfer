@@ -258,7 +258,7 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads,
         for (int item = 0; item < 2; ++item) {
             const int local_row = reducer_lane * 2 + item;
             keys[item]          = output.key(reusable.reduction.scores[column][local_row],
-                                             row_begin + local_row, rows);
+                                             row_begin + local_row, rows, column_begin + column);
         }
         MmaWarpSort(reusable.reduction.sort[reducer_warp])
             .Sort(keys, common::ScoreIdOrderGreater{});
@@ -283,7 +283,8 @@ void launch_q4_topk_mma(const Tensor& hidden, const Weight& head, const Tensor* 
     const TopKHeadOutput output{static_cast<std::uint64_t*>(workspace.partial_keys.data),
                                 map ? static_cast<const int*>(map->data) : nullptr,
                                 workspace.producer_groups, workspace.row_begin,
-                                map ? kLinearTopKMappedRows : kLinearTopKFullValidRows};
+                                map ? kLinearTopKMappedRows : kLinearTopKFullValidRows,
+                                workspace.penalty, workspace.column_offset};
     q4_mma_linear_topk_kernel<kHidden, TileColumns, kBlockK>
         <<<dim3(workspace.producer_groups, common::div_up(hidden.ne[1], TileColumns)),
            MmaSchedule<TileColumns, kBlockK>::kThreads, shared_bytes, stream>>>(

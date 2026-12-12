@@ -54,7 +54,7 @@ __global__ __launch_bounds__(256) void select_scores(const float* scores, Output
         const float values[]{first.x,  first.y,  first.z,  first.w,
                              second.x, second.y, second.z, second.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) keys[i] = output.key(values[i], row + i, rows);
+        for (int i = 0; i < 8; ++i) keys[i] = output.key(values[i], row + i, rows, column);
     }
     const auto chosen = topk_warp_rank(keys);
     if (lane < 16) output.publish(group, column, lane, chosen);

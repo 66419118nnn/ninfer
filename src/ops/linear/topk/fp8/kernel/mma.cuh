@@ -58,7 +58,8 @@ __global__
 __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_linear_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, std::int32_t valid_rows, std::int32_t first_row,
-    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, std::int32_t columns) {
+    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, std::int32_t columns,
+    LinearTopKPenalty penalty, std::int32_t column_offset) {
     constexpr int kKTiles       = kHidden / kBlockK;
     constexpr int kBlockRows    = 64;
     constexpr int kSortItems    = 2;
@@ -242,8 +243,11 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_l
             const int local_row = reducer_lane * 2 + item;
             const int row       = row_begin + local_row;
             if (row < valid_rows) {
-                keys[item] = common::score_id_order_key(
-                    reusable.reduction.scores[column][local_row], first_row + row);
+                const int global_id  = first_row + row;
+                const float adjusted = topk_apply_penalty(
+                    reusable.reduction.scores[column][local_row], global_id,
+                    column_offset + column_begin + column, penalty);
+                keys[item] = common::score_id_order_key(adjusted, global_id);
             }
         }
         MmaWarpSort(reusable.reduction.sort[reducer_warp])
@@ -284,7 +288,7 @@ void launch_fp8_topk_mma(const Tensor& hidden, const Weight& head, const Tensor*
             static_cast<const std::uint8_t*>(head.qdata),
             static_cast<const __nv_bfloat16*>(head.scales), valid_rows, workspace.row_begin,
             static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
-            hidden.ne[1]);
+            hidden.ne[1], workspace.penalty, workspace.column_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 

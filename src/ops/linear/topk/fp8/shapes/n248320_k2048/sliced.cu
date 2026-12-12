@@ -12,7 +12,7 @@ namespace {
 struct GemvTopKOutput : TopKHeadOutput {
     __device__ void store(int row, int token, float score) const {
         publish(row / kLinearTopKDirectRows, token, row % kLinearTopKDirectRows,
-                key(score, row, kLinearTopKFullRows));
+                key(score, row, kLinearTopKFullRows, token));
     }
 };
 
@@ -21,7 +21,8 @@ void launch_gemv(const Tensor& x, const Weight& w, const Tensor*,
     using S =
         Fp8ScheduleInstance<Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Streaming, 2, 2>, 2048>;
     const GemvTopKOutput out{{static_cast<std::uint64_t*>(scratch.partial_keys.data), nullptr,
-                              scratch.producer_groups, 0, kLinearTopKFullValidRows}};
+                              scratch.producer_groups, 0, kLinearTopKFullValidRows,
+                              scratch.penalty, scratch.column_offset}};
     launch_fp8_a16_gemv<S>(fp8_a16_operands(x, w), out, LinearIdentityEpilogue{}, stream);
 }
 } // namespace

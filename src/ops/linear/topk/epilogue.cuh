@@ -1,5 +1,6 @@
 #pragma once
 #include "ops/common/cuda/reduce.cuh"
+#include "ops/linear/topk/workspace.h"
 #include <cub/warp/warp_merge_sort.cuh>
 
 namespace ninfer::ops::detail {
@@ -7,10 +8,14 @@ struct TopKHeadOutput {
     std::uint64_t* keys;
     const int* map;
     int groups, begin, domain;
+    LinearTopKPenalty penalty{};
+    int column_offset = 0;
 
-    __device__ std::uint64_t key(float score, int row, int rows) const {
+    __device__ std::uint64_t key(float score, int row, int rows, int token) const {
         if (row >= rows || begin + row >= domain) return 0;
-        return common::score_id_order_key(score, map ? map[row] : begin + row);
+        const int global_id = map ? map[row] : begin + row;
+        return common::score_id_order_key(
+            topk_apply_penalty(score, global_id, column_offset + token, penalty), global_id);
     }
 
     __device__ void publish(int group, int token, int rank, std::uint64_t value) const {
@@ -54,7 +59,7 @@ __device__ void select_topk_columns(Out out, const float* scores,
 #pragma unroll
         for (int i = 0; i < BR / 32; ++i) {
             const int r = lane * (BR / 32) + i;
-            key[i]      = out.key(scores[c * BR + r], row0 + r, rows);
+            key[i]      = out.key(scores[c * BR + r], row0 + r, rows, token0 + c);
         }
         if constexpr (RepeatedMax) {
             const auto chosen = topk_warp_rank(key);

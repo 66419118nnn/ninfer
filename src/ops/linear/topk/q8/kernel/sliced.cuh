@@ -24,7 +24,8 @@ __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_grouped_ksplit_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, std::int32_t valid_rows,
-    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns) {
+    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns,
+    LinearTopKPenalty penalty, std::int32_t column_offset) {
     using Geometry           = Q8LinearGeometry<248320, 5120>;
     constexpr int kHidden    = Geometry::kInputRows;
     constexpr int kTileK     = Schedule::kWarpK;
@@ -262,8 +263,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_grouped
             }
         }
         __syncthreads();
-        grouped_ksplit_topk_consume<Capacity, kTileCols, kWarps>(partial, topk, row_begin,
-                                                                 valid_rows, columns);
+        grouped_ksplit_topk_consume<Capacity, kTileCols, kWarps>(
+            partial, topk, row_begin, valid_rows, columns, penalty, column_offset);
     }
 
     grouped_ksplit_topk_publish(topk, partial_keys, producer_groups, columns);

@@ -5,12 +5,30 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/linear.h"
-
+#include "ninfer/ops/sampling.h"
 
 #include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops {
+
+/**
+ * Optional per-request committed-token penalty configuration for linear_topk.
+ * When configs is non-null, column c maps to request row b = c / steps_per_row
+ * (steps_per_row >= 1, hidden.ne[1] % steps_per_row == 0). Each participating token's
+ * computed FP32 projection score is adjusted before Top-16 selection by:
+ *
+ *   adjusted_v = score_v
+ *                - configs[b].presence_penalty * (count_v > 0)
+ *                - configs[b].frequency_penalty * count_v
+ *
+ * where count_v = configs[b].token_counts[v] (or 0 if token_counts is null).
+ * configs and referenced token_counts are read-only and must not overlap outputs or workspace.
+ */
+struct LinearTopKPenalty {
+    const SamplingConfig* configs = nullptr;
+    std::int32_t steps_per_row    = 1;
+};
 
 // Capacity for every extent in the inclusive interval; invalid profiles or intervals throw.
 [[nodiscard]] std::size_t linear_topk_workspace_capacity_bytes(QType qtype, std::int32_t head_rows,
@@ -36,7 +54,7 @@ namespace ninfer::ops {
  */
 void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_rows,
                  Tensor& candidate_ids, Tensor& candidate_scores, MemoryArena& workspace,
-                 CudaExecutionView execution);
+                 CudaExecutionView execution, LinearTopKPenalty penalty = {});
 
 /**
  * Mapped-head form: use every row of a registered Q4_G64_FP16 head and map its local row
@@ -45,7 +63,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
  */
 void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_global_ids,
                  Tensor& candidate_ids, Tensor& candidate_scores, MemoryArena& workspace,
-                 CudaExecutionView execution);
+                 CudaExecutionView execution, LinearTopKPenalty penalty = {});
 
 // Capacity for the key-producing overload below, for every positive column extent in
 // [min_columns,max_columns]. The query includes activation encoding and all candidate merges.
@@ -73,6 +91,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_
  */
 void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t token_begin,
                  std::int32_t token_domain, LinearPolicy policy, Tensor& keys,
-                 MemoryArena& workspace, CudaExecutionView execution);
+                 MemoryArena& workspace, CudaExecutionView execution,
+                 LinearTopKPenalty penalty = {});
 
 } // namespace ninfer::ops

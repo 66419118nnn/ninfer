@@ -30,7 +30,8 @@ grouped_ksplit_topk_initialize(GroupedKSplitTopKStorage<Capacity, Warps>& storag
 template <int Capacity, int TileColumns, int Warps>
 __device__ __forceinline__ void
 grouped_ksplit_topk_consume(const float* scores, GroupedKSplitTopKStorage<Capacity, Warps>& storage,
-                            std::int32_t row_begin, std::int32_t valid_rows, int columns) {
+                            std::int32_t row_begin, std::int32_t valid_rows, int columns,
+                            LinearTopKPenalty penalty, std::int32_t column_offset) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     for (int column = warp; column < columns; column += Warps) {
@@ -38,7 +39,9 @@ grouped_ksplit_topk_consume(const float* scores, GroupedKSplitTopKStorage<Capaci
         if (lane < kLinearTopK) {
             const int row = row_begin + lane;
             if (row < valid_rows) {
-                key[0] = common::score_id_order_key(scores[lane * TileColumns + column], row);
+                const float adjusted = topk_apply_penalty(
+                    scores[lane * TileColumns + column], row, column_offset + column, penalty);
+                key[0] = common::score_id_order_key(adjusted, row);
             }
         } else {
             key[0] = storage.top_keys[column][lane - kLinearTopK];

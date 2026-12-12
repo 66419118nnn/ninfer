@@ -17,7 +17,8 @@ void launch_gemv(const Tensor& hidden, const Weight& head, const Tensor*,
                           Q4GemvCodeTransfer::AsyncVector16, Q4GemvScaleAccess::SharedPair32,
                           Cache::ca, 32, 1>;
     const Q4TopKOutput output{static_cast<std::uint64_t*>(workspace.partial_keys.data), nullptr,
-                              workspace.producer_groups, kLinearTopKFullValidRows};
+                              workspace.producer_groups, kLinearTopKFullValidRows,
+                              workspace.penalty, workspace.column_offset};
     launch_q4_a16_gemv<Schedule>(q4_linear_operands(hidden, head), output, LinearIdentityEpilogue{},
                                  stream);
 }

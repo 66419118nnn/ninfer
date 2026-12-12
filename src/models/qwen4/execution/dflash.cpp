@@ -226,7 +226,7 @@ void DFlashRun::finish() {
     ops::rmsnorm_pack_tail(residual_, p.final_norm, c.rms_norm_eps, hidden, cuda_);
     auto ids = outputs_.candidate_ids.view({k, steps * batch});
     ops::linear_topk(hidden, p.head.weight, dimension(profile.public_tokens), ids, scores, arena,
-                     cuda_);
+                     cuda_, ops::LinearTopKPenalty{inputs_.sampling, steps});
     auto flat = projected.view({projected.ne[0], steps * batch});
     ops::linear(hidden, p.selector.weight, flat, p.selector.policy, arena, cuda_);
     ops::candidate_selector_path(outputs_.candidate_ids, scores.view({k, steps, batch}), projected,

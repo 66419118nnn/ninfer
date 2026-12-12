@@ -10,7 +10,7 @@ void run(const Tensor& hidden, const Weight& head, const Tensor*,
          const LinearTopKWorkspace& workspace, cudaStream_t stream) {
     const TopKHeadOutput out{static_cast<std::uint64_t*>(workspace.partial_keys.data), nullptr,
                              workspace.producer_groups, workspace.row_begin,
-                             kLinearTopKFullValidRows};
+                             kLinearTopKFullValidRows, workspace.penalty, workspace.column_offset};
     launch_fp8_a16_mma<Schedule>(fp8_a16_operands(hidden, head), out, TopKPanelEpilogue<64, true>{},
                                  stream);
 }

@@ -433,12 +433,7 @@ struct Fixture {
         std::vector<int> host_counts(kTokenDomain, 7);
         DeviceBuffer counts = to_device(host_counts);
         for (auto& config : configs) {
-            config.top_k             = 1;
-            config.top_p             = 0.01F;
-            config.min_p             = 0.9F;
-            config.presence_penalty  = 2.0F;
-            config.frequency_penalty = 3.0F;
-            config.token_counts      = static_cast<int*>(counts.data());
+            config.token_counts = static_cast<int*>(counts.data());
         }
         const WalkResult expected = walk_oracle(candidate_ids, lattice, configs, base_positions);
 
@@ -686,11 +681,230 @@ struct Fixture {
             verify_exact("selector preserves hidden",
                          from_device<std::uint16_t>(hidden_device.data(), projected_hidden.size()),
                          projected_hidden);
-        failures += verify_exact("selector ignores token counts",
+        failures += verify_exact("selector preserves token counts",
                                  from_device<int>(counts.data(), host_counts.size()), host_counts);
         return failures;
     }
 };
+
+int aligned_sampling_and_penalties() {
+    constexpr int steps = 7;
+    Fixture fixture(steps);
+    auto candidate_ids  = fixture.make_candidate_ids();
+    auto unary_scores   = fixture.make_unary_scores(3);
+    auto hidden_bits    = fixture.make_projected_hidden();
+    const auto anchors  = fixture.make_anchors();
+    const auto base_pos = fixture.make_base_positions();
+
+    // Repeat step-0 candidate 0 across steps 1 and 2 to exercise overlay counts 1 and 2
+    // for both unseen (committed=0) and already-committed (committed>0) tokens.
+    for (int b = 0; b < kMaxBatch; ++b) {
+        const int repeated = candidate_ids[fixture.candidate_offset(b, 0, 0)];
+        for (int step : {1, 2}) {
+            candidate_ids[fixture.candidate_offset(b, step, 0)] = repeated;
+        }
+        for (int c = 0; c < kCandidates; ++c) {
+            unary_scores[fixture.candidate_offset(b, 0, c)] = c == 0 ? 6.0F : -2.0F;
+            unary_scores[fixture.candidate_offset(b, 1, c)] =
+                c == 0 ? 4.2F : (c == 1 ? 3.4F : (c == 2 ? 2.6F : 1.0F - 0.15F * c));
+            unary_scores[fixture.candidate_offset(b, 2, c)] =
+                c == 0 ? 5.0F : (c == 1 ? 3.5F : 1.0F - 0.1F * c);
+        }
+    }
+
+    const auto lattice = fixture.build_lattice(candidate_ids, unary_scores, hidden_bits, anchors);
+    std::vector<int> host_counts(kTokenDomain, 0);
+    // Odd batches mark their repeated token as already committed (count=3);
+    // even batches leave it unseen (count=0) so presence_penalty applies on overlay.
+    for (int b = 1; b < kMaxBatch; b += 2) {
+        host_counts[candidate_ids[fixture.candidate_offset(b, 0, 0)]] = 3;
+    }
+    DeviceBuffer counts = to_device(host_counts);
+
+    std::vector<ops::SamplingConfig> configs(kMaxBatch);
+    for (int b = 0; b < kMaxBatch; ++b) {
+        auto& cfg         = configs[b];
+        cfg.seed          = 0x515000ULL + b * 131ULL;
+        cfg.token_counts  = (b == 6) ? nullptr : static_cast<const int*>(counts.data());
+        cfg.temperature   = (b == 7) ? 0.0F : 0.7F;
+        cfg.presence_penalty  = (b % 2 == 0) ? 1.8F : 2.5F;
+        cfg.frequency_penalty = 0.6F;
+        if (b == 0) {
+            cfg.top_k = 3;
+        } else if (b == 1) {
+            cfg.min_p = 0.25F;
+        } else if (b == 2) {
+            cfg.top_p = 0.72F;
+        } else if (b == 3) {
+            cfg.top_k = 6;
+            cfg.min_p = 0.08F;
+            cfg.top_p = 0.80F;
+        } else if (b == 4) {
+            cfg.top_p = 0.01F;
+        } else if (b == 5) {
+            cfg.top_k = 4;
+            cfg.top_p = 0.85F;
+        } else if (b == 6) {
+            cfg.top_p = 0.75F;
+        }
+    }
+
+    // Independent FP64 mathematical oracle for aligned penalties + top_k/min_p/top_p.
+    std::vector<int> ref_drafts(static_cast<std::size_t>(kMaxBatch) * steps);
+    std::vector<double> ref_q(static_cast<std::size_t>(kMaxBatch) * steps * kCandidates, 0.0);
+    std::vector<double> ref_conf(static_cast<std::size_t>(kMaxBatch) * steps, 0.0);
+    for (int b = 0; b < kMaxBatch; ++b) {
+        const auto& cfg = configs[b];
+        int pred_rank   = 0;
+        std::vector<int> chosen;
+        for (int step = 0; step < steps; ++step) {
+            const std::size_t base = fixture.lattice_offset(b, step, pred_rank, 0);
+            std::array<double, kCandidates> edges{};
+            for (int c = 0; c < kCandidates; ++c) {
+                double e      = lattice[base + c];
+                const int cid = candidate_ids[fixture.candidate_offset(b, step, c)];
+                int overlay   = 0;
+                for (int prev : chosen) overlay += (prev == cid);
+                if (overlay > 0) {
+                    const int committed = cfg.token_counts ? host_counts[cid] : 0;
+                    if (committed == 0) e -= cfg.presence_penalty;
+                    e -= cfg.frequency_penalty * static_cast<double>(overlay);
+                }
+                edges[c] = e;
+            }
+            const double max_e = *std::max_element(edges.begin(), edges.end());
+            const double tau   = cfg.temperature > 0.0F ? cfg.temperature : 1.0;
+            double full_mass   = 0.0;
+            for (int c = 0; c < kCandidates; ++c) full_mass += std::exp((edges[c] - max_e) / tau);
+            ref_conf[b * steps + step] = 1.0 / full_mass;
+
+            int selected = 0;
+            if (cfg.temperature <= 0.0F) {
+                for (int c = 0; c < kCandidates; ++c) {
+                    if (edges[c] == max_e) {
+                        selected = c;
+                        break;
+                    }
+                }
+                ref_q[fixture.candidate_offset(b, step, selected)] = 1.0;
+            } else {
+                std::array<int, kCandidates> order{};
+                for (int c = 0; c < kCandidates; ++c) order[c] = c;
+                std::stable_sort(order.begin(), order.end(),
+                                 [&](int lhs, int rhs) { return edges[lhs] > edges[rhs]; });
+                const int cap =
+                    (cfg.top_k > 0 && cfg.top_k < kCandidates) ? cfg.top_k : kCandidates;
+                std::array<double, kCandidates> weights{};
+                double top_k_sum = 0.0;
+                for (int j = 0; j < cap; ++j) {
+                    weights[j] = std::exp((edges[order[j]] - max_e) / cfg.temperature);
+                    top_k_sum += weights[j];
+                }
+                const double min_p_thresh = cfg.min_p > 0.0F ? cfg.min_p * weights[0] : -1.0;
+                const bool top_p_active   = cfg.top_p < 1.0F;
+                const double top_p_goal   = cfg.top_p * top_k_sum;
+                double cum                = 0.0;
+                int support               = 0;
+                for (int j = 0; j < cap; ++j) {
+                    if (min_p_thresh >= 0.0 && weights[j] < min_p_thresh) break;
+                    cum += weights[j];
+                    support = j + 1;
+                    if (top_p_active && cum >= top_p_goal) break;
+                }
+                support     = std::max(support, 1);
+                double ssum = 0.0;
+                for (int j = 0; j < support; ++j) ssum += weights[j];
+                for (int j = 0; j < support; ++j) {
+                    ref_q[fixture.candidate_offset(b, step, order[j])] = weights[j] / ssum;
+                }
+                const double u = fixture.oracle_uniform(cfg.seed, base_pos[b] + step);
+                double acc     = 0.0;
+                selected       = -1;
+                for (int c = 0; c < kCandidates; ++c) {
+                    const double p = ref_q[fixture.candidate_offset(b, step, c)];
+                    if (p > 0.0) {
+                        acc += p;
+                        selected = c;
+                        if (u < acc) break;
+                    }
+                }
+            }
+            const int token = candidate_ids[fixture.candidate_offset(b, step, selected)];
+            ref_drafts[b * steps + step] = token;
+            chosen.push_back(token);
+            pred_rank = selected;
+        }
+    }
+
+    DeviceBuffer cand_dev   = to_device(candidate_ids);
+    DeviceBuffer unary_dev  = to_device(unary_scores);
+    DeviceBuffer hidden_dev = to_device(hidden_bits);
+    DeviceBuffer anchor_dev = to_device(anchors);
+    DeviceBuffer pos_dev    = to_device(base_pos);
+    DeviceBuffer cfg_dev    = to_device(configs);
+    DeviceBuffer pred_dev(cuda_environment().context.device(),
+                          static_cast<std::size_t>(kRank) * kCodebookRows * sizeof(std::uint16_t));
+    DeviceBuffer succ_dev(cuda_environment().context.device(),
+                          static_cast<std::size_t>(kRank) * kCodebookRows * sizeof(std::uint16_t));
+    pred_dev.fill();
+    succ_dev.fill();
+    const auto tokens = fixture.accessed_tokens(candidate_ids, anchors);
+    fixture.populate_codebook(pred_dev, tokens, true);
+    fixture.populate_codebook(succ_dev, tokens, false);
+    Tensor pred(pred_dev.span(), DType::BF16, {kRank, kCodebookRows});
+    Tensor succ(succ_dev.span(), DType::BF16, {kRank, kCodebookRows});
+
+    int failures = 0;
+    // B=4 hits Lattice route; B=8 hits Direct route.
+    for (int batch_size : {4, 8}) {
+        const std::size_t draft_count = static_cast<std::size_t>(batch_size) * steps;
+        const std::size_t q_count     = draft_count * kCandidates;
+        GuardedDeviceBuffer drafts_buf(draft_count * sizeof(int));
+        GuardedDeviceBuffer q_buf(q_count * sizeof(float));
+        GuardedDeviceBuffer conf_buf(draft_count * sizeof(float));
+        const auto capacity = ops::candidate_selector_path_workspace_capacity_bytes(
+            ops::CandidateSelectorInput::Candidates, steps, steps, batch_size, batch_size);
+        GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+        MemoryArena workspace(scratch.span());
+        Tensor ids(cand_dev.span(), DType::I32, {kCandidates, steps, batch_size});
+        Tensor unary(unary_dev.span(), DType::FP32, {kCandidates, steps, batch_size});
+        Tensor hidden(hidden_dev.span(), DType::BF16, {kRank, steps, batch_size});
+        Tensor anchor(anchor_dev.span(), DType::I32, {batch_size});
+        Tensor positions(pos_dev.span(), DType::I32, {batch_size});
+        Tensor drafts(drafts_buf.span(), DType::I32, {steps, batch_size});
+        Tensor q(q_buf.span(), DType::FP32, {kCandidates, steps, batch_size});
+        Tensor conf(conf_buf.span(), DType::FP32, {steps, batch_size});
+        const auto* cfg_ptr = static_cast<const ops::SamplingConfig*>(cfg_dev.data());
+        const auto cuda     = cuda_environment().default_execution;
+
+        ops::candidate_selector_path(ids, unary, hidden, anchor, pred, succ, kTokenDomain,
+                                     positions, cfg_ptr, drafts, q, conf, {}, workspace, cuda);
+        cuda_synchronize();
+
+        const auto label  = "aligned_selector B=" + std::to_string(batch_size);
+        const auto got_d  = from_device<int>(drafts_buf.data(), draft_count);
+        const auto got_q  = from_device<float>(q_buf.data(), q_count);
+        const auto got_c  = from_device<float>(conf_buf.data(), draft_count);
+        failures += verify_exact(
+            (label + " drafts").c_str(), got_d,
+            std::vector<int>(ref_drafts.begin(), ref_drafts.begin() + draft_count));
+        failures += verify_pointwise(label + " q", std::vector<double>(got_q.begin(), got_q.end()),
+                                     std::span<const double>(ref_q.data(), q_count),
+                                     kProbabilityCriterion);
+        failures += verify_pointwise(label + " confidence",
+                                     std::vector<double>(got_c.begin(), got_c.end()),
+                                     std::span<const double>(ref_conf.data(), draft_count),
+                                     kProbabilityCriterion);
+        failures += fixture.verify_draws(label, batch_size, candidate_ids, configs, base_pos, got_d,
+                                         got_q);
+        failures += drafts_buf.verify_guards(label + " drafts") +
+                    q_buf.verify_guards(label + " q") + conf_buf.verify_guards(label + " conf") +
+                    scratch.verify_guards(label + " scratch");
+    }
+    failures += verify_exact("aligned selector preserves token counts",
+                             from_device<int>(counts.data(), host_counts.size()), host_counts);
+    return failures;
+}
 
 int weight_contracts() {
     constexpr int steps = 7, batch = 1, rows = 64, domain = rows - 4;
@@ -802,6 +1016,8 @@ void add_gathered_selector_cases(ninfer::test::OpSuite& suite);
 void add_candidate_selector_cases(ninfer::test::OpSuite& suite) {
     add_gathered_selector_cases(suite);
     suite.add("selector/weight/contracts", weight_contracts, {{"suite", "selector"}});
+    suite.add("candidate_selector/aligned_sampling_penalties", aligned_sampling_and_penalties,
+              {{"suite", "selector"}});
     for (int steps = 1; steps <= 15; ++steps)
         suite.add("candidate_selector/k" + std::to_string(steps),
                   [=] { return Fixture(steps).run(); },
