@@ -174,22 +174,63 @@ __device__ __forceinline__ void store_state_float4(StateT* destination, float4 v
 template <class StateT>
 __device__ __forceinline__ float4 load_state_float4_l2_retained(const StateT* source) {
     static_assert(std::is_same_v<StateT, float> || std::is_same_v<StateT, __nv_bfloat16>);
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
     const auto policy = l2_retained_policy();
     if constexpr (std::is_same_v<StateT, float>) {
         float4 value;
-        asm volatile("ld.global.cg.L2::cache_hint.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
+        asm volatile("ld.global.cg.L2::cache_hint.L2::256B.v4.f32 {%0,%1,%2,%3}, [%4], %5;"
                      : "=f"(value.x), "=f"(value.y), "=f"(value.z), "=f"(value.w)
                      : "l"(source), "l"(policy));
         return value;
     } else {
         uint2 packed;
-        asm volatile("ld.global.cg.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+        asm volatile("ld.global.cg.L2::cache_hint.L2::256B.v2.u32 {%0,%1}, [%2], %3;"
                      : "=r"(packed.x), "=r"(packed.y)
                      : "l"(source), "l"(policy));
         const float2 low  = bf16x2_bits_to_float2(packed.x);
         const float2 high = bf16x2_bits_to_float2(packed.y);
         return make_float4(low.x, low.y, high.x, high.y);
     }
+#else
+    return load_state_float4(source);
+#endif
+}
+
+template <class StateT>
+__device__ __forceinline__ void store_state_float4_l2_retained(StateT* destination, float4 value) {
+    static_assert(std::is_same_v<StateT, float> || std::is_same_v<StateT, __nv_bfloat16>);
+#if defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 4))
+    const auto policy = l2_retained_policy();
+    if constexpr (std::is_same_v<StateT, float>) {
+        asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;" ::"l"(destination),
+                     "f"(value.x), "f"(value.y), "f"(value.z), "f"(value.w), "l"(policy)
+                     : "memory");
+    } else {
+        const std::uint32_t low  = pack_bf16x2(value.x, value.y);
+        const std::uint32_t high = pack_bf16x2(value.z, value.w);
+        asm volatile("st.global.L2::cache_hint.v2.u32 [%0], {%1,%2}, %3;" ::"l"(destination),
+                     "r"(low), "r"(high), "l"(policy)
+                     : "memory");
+    }
+#else
+    store_state_float4(destination, value);
+#endif
+}
+
+template <class StateT>
+__device__ __forceinline__ void load_state_vec4_l2_retained(float (&values)[4],
+                                                            const StateT* source) {
+    const float4 v = load_state_float4_l2_retained(source);
+    values[0] = v.x, values[1] = v.y, values[2] = v.z, values[3] = v.w;
+}
+
+template <class StateT>
+__device__ __forceinline__ void store_state_vec4_l2_retained(StateT* destination,
+                                                             const float (&values)[4]) {
+    store_state_float4_l2_retained(destination,
+                                   make_float4(values[0], values[1], values[2], values[3]));
 }
 
 template <class StateT>

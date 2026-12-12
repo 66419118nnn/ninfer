@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/cuda/memory.cuh"
@@ -36,13 +37,21 @@ static_assert(kStateDim % kBlockDv == 0);
 template <class StateT>
 __device__ __forceinline__ void load_qk_lane(float (&reg)[kQkPerLane], const StateT* base,
                                              std::uint32_t dqk_base) {
+#if !NINFER_TARGET_SPARK
+    common::load_state_vec4_l2_retained(reg, base + dqk_base);
+#else
     common::load_state_vec4(reg, base + dqk_base);
+#endif
 }
 
 template <class StateT>
 __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], StateT* base,
                                               std::uint32_t dqk_base) {
+#if !NINFER_TARGET_SPARK
+    common::store_state_vec4_l2_retained(base + dqk_base, reg);
+#else
     common::store_state_vec4(base + dqk_base, reg);
+#endif
 }
 
 inline constexpr float kQkL2NormEps = 1.0e-6f;

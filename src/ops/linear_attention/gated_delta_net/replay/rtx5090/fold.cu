@@ -12,8 +12,9 @@ __device__ __forceinline__ float4 load_state_row(const StateT* state, int row, i
 
 template <class StateT>
 __device__ __forceinline__ void store_state_row(StateT* state, int row, int col, float4 value) {
-    // A fold streams the state once. Prefer early eviction of completed state rows.
-    common::store_state_float4_streaming(state + row * kStateDim + col, value);
+    // Keep folded GDN recurrent state (30 MiB BF16 / 60 MiB FP32) resident in RTX 5090's 96 MiB L2
+    // for the immediately following decode/verify step instead of evicting via streaming store.
+    common::store_state_float4_l2_retained(state + row * kStateDim + col, value);
 }
 
 template <int RowsPerPass, bool Sequential, class StateT>
