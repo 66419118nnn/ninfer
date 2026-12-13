@@ -6,11 +6,14 @@ namespace ninfer::ops::detail {
 namespace {
 using Schedule = Fp8ScheduleInstance<Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>, 2048>;
 
-void run(const Tensor& hidden, const Weight& head, const Tensor*,
+void run(const Tensor& hidden, const Weight& head, const Tensor* id_map,
          const LinearTopKWorkspace& workspace, cudaStream_t stream) {
-    const TopKHeadOutput out{static_cast<std::uint64_t*>(workspace.partial_keys.data), nullptr,
-                             workspace.producer_groups, workspace.row_begin,
-                             kLinearTopKFullValidRows, workspace.penalty, workspace.column_offset};
+    const TopKHeadOutput out{
+        static_cast<std::uint64_t*>(workspace.partial_keys.data),
+        id_map ? static_cast<const int*>(id_map->data) : nullptr, workspace.producer_groups,
+        workspace.row_begin,
+        id_map ? (workspace.row_begin + head.n) : kLinearTopKFullValidRows, workspace.penalty,
+        workspace.column_offset};
     launch_fp8_a16_mma<Schedule>(fp8_a16_operands(hidden, head), out, TopKPanelEpilogue<64, true>{},
                                  stream);
 }

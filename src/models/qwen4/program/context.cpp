@@ -29,6 +29,15 @@ void RankProgramImpl::advance_context() {
                     CUDA_CHECK(cudaMemsetAsync(output.data, 0, output.bytes(), transfer.stream()));
                 } else {
                     input.counts.restore({counts, vocabulary});
+                    if (parameters.dmtp && parameters.dmtp->has_shortlist()) {
+                        auto& resident = *bindings[lane];
+                        for (std::uint32_t id = 0; id < vocabulary; ++id) {
+                            if (counts[id] > 0) {
+                                const TokenId tok = static_cast<TokenId>(id);
+                                record_dmtp_supplement(resident, {&tok, 1});
+                            }
+                        }
+                    }
                     copy_bytes_async({output.data, output.bytes(), transfer.device()},
                                      {counts, output.bytes(), Device::cpu(), true}, transfer);
                 }

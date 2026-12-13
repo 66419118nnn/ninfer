@@ -3,8 +3,11 @@
 #include "core/nf4.h"
 #include "core/platform.h"
 #include "models/qwen4/ple/placement.h"
+#include "models/common/bindings.h"
 #include "models/common/frontend/digest.h"
+#include "text/tokenizer.h"
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
 
 #if NINFER_ENABLE_DISTRIBUTED
@@ -12,6 +15,130 @@
 #endif
 
 namespace ninfer::models::qwen4 {
+namespace {
+
+bool decode_utf8_next(std::string_view s, std::size_t& i, std::uint32_t& cp) noexcept {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80U) {
+        cp = b0;
+        ++i;
+        return true;
+    }
+    if ((b0 & 0xE0U) == 0xC0U && i + 1 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        if ((b1 & 0xC0U) != 0x80U) {
+            ++i;
+            return false;
+        }
+        cp = ((b0 & 0x1FU) << 6) | (b1 & 0x3FU);
+        i += 2;
+        return true;
+    }
+    if ((b0 & 0xF0U) == 0xE0U && i + 2 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U) {
+            ++i;
+            return false;
+        }
+        cp = ((b0 & 0x0FU) << 12) | ((b1 & 0x3FU) << 6) | (b2 & 0x3FU);
+        i += 3;
+        return true;
+    }
+    if ((b0 & 0xF8U) == 0xF0U && i + 3 < s.size()) {
+        const auto b1 = static_cast<unsigned char>(s[i + 1]);
+        const auto b2 = static_cast<unsigned char>(s[i + 2]);
+        const auto b3 = static_cast<unsigned char>(s[i + 3]);
+        if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U) {
+            ++i;
+            return false;
+        }
+        cp = ((b0 & 0x07U) << 18) | ((b1 & 0x3FU) << 12) | ((b2 & 0x3FU) << 6) | (b3 & 0x3FU);
+        i += 4;
+        return true;
+    }
+    ++i;
+    return false;
+}
+
+std::vector<std::int32_t> build_bilingual_dmtp_shortlist(const ModelDefinition& def,
+                                                         std::int32_t public_tokens,
+                                                         std::int32_t target_rows) {
+    if (target_rows <= 0 || public_tokens < target_rows) return {};
+    const auto& res = def.resources().text;
+    if (res.tokenizer_json.empty() || res.tokenizer_config_json.empty()) return {};
+    const text::Tokenizer tok({res.tokenizer_json, res.tokenizer_config_json});
+
+    std::vector<std::uint8_t> chosen(static_cast<std::size_t>(public_tokens), 0);
+    std::vector<std::int32_t> specials, base_ids, cjk_ids;
+    specials.reserve(64);
+    base_ids.reserve(40000);
+    cjk_ids.reserve(60000);
+
+    for (std::int32_t id = 0; id < public_tokens; ++id) {
+        if (!tok.is_valid_token(id)) continue;
+        if (id >= 248044 || tok.is_special_token(id)) {
+            if (static_cast<std::int32_t>(specials.size()) < 64) specials.push_back(id);
+            continue;
+        }
+        const auto view = tok.decoded_token(id);
+        bool has_cjk    = false;
+        bool has_other  = false;
+        for (std::size_t i = 0; i < view.bytes.size();) {
+            std::uint32_t cp = 0;
+            if (!decode_utf8_next(view.bytes, i, cp)) continue;
+            if ((cp >= 0x4E00U && cp <= 0x9FFFU) || (cp >= 0x3400U && cp <= 0x4DBFU) ||
+                (cp >= 0x3000U && cp <= 0x303FU) || (cp >= 0xFF00U && cp <= 0xFFEFU)) {
+                has_cjk = true;
+            } else if ((cp >= 0x0400U && cp <= 0x052FU) || (cp >= 0x0600U && cp <= 0x06FFU) ||
+                       (cp >= 0x0900U && cp <= 0x0E7FU) || (cp >= 0x1100U && cp <= 0x11FFU) ||
+                       (cp >= 0x3040U && cp <= 0x30FFU) || (cp >= 0xAC00U && cp <= 0xD7AFU)) {
+                has_other = true;
+            }
+        }
+        if (has_cjk)
+            cjk_ids.push_back(id);
+        else if (!has_other)
+            base_ids.push_back(id);
+    }
+
+    std::vector<std::int32_t> out;
+    out.reserve(static_cast<std::size_t>(target_rows));
+    const auto add = [&](std::int32_t id) {
+        if (id < 0 || id >= public_tokens || chosen[static_cast<std::size_t>(id)]) return;
+        chosen[static_cast<std::size_t>(id)] = 1;
+        out.push_back(id);
+    };
+    for (const auto id : specials) add(id);
+    const std::int32_t base_budget = std::min<std::int32_t>(32000, target_rows / 2);
+    for (std::size_t i = 0; i < base_ids.size() && static_cast<std::int32_t>(i) < base_budget; ++i)
+        add(base_ids[i]);
+    for (const auto id : cjk_ids) {
+        if (static_cast<std::int32_t>(out.size()) >= target_rows) break;
+        add(id);
+    }
+    for (const auto id : base_ids) {
+        if (static_cast<std::int32_t>(out.size()) >= target_rows) break;
+        add(id);
+    }
+    for (std::int32_t id = 0;
+         id < public_tokens && static_cast<std::int32_t>(out.size()) < target_rows; ++id) {
+        add(id);
+    }
+    std::ranges::sort(out);
+    return out;
+}
+
+bool supports_dmtp_shortlist(const execution::ModelProfile& profile) noexcept {
+    return profile.config.dmtp && profile.mtp &&
+           profile.mtp->head.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+           profile.mtp->head.k == ops::kDmtpHidden &&
+           profile.mtp->head.n == 248320 &&
+           profile.public_tokens >= static_cast<std::uint32_t>(ops::kDmtpShortlistSize);
+}
+
+} // namespace
+
 Startup::Startup(const artifact::Reader& definition_source, const artifact::Reader& rank_source,
                  const EngineOptions& options, Device device)
     : reader_(rank_source), definition_(read_definition(definition_source, load_options(options))) {
@@ -43,8 +170,10 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
     }
     if (definition_->config().dmtp) {
         dmtp_path_         = options.speculative.dmtp_path;
+        const std::int32_t shortlist_rows =
+            supports_dmtp_shortlist(*disk_profile_) ? ops::kDmtpShortlistSize : 0;
         dmtp_weight_bytes_ = execution::DmtpWeights::estimate_vram_bytes(
-            dmtp_path_, dimension(definition_->config().text.vocabulary));
+            dmtp_path_, dimension(definition_->config().text.vocabulary), shortlist_rows);
     }
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes + dmtp_weight_bytes_,
@@ -120,9 +249,21 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, const Ex
         plan.placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(), placement,
         placement == ple::Placement::Disk ? disk_table_ : nullptr);
     auto model = materialize_model(std::move(resolved), device, &observer);
-    if (definition_->config().dmtp)
+    if (definition_->config().dmtp) {
+        const bool use_shortlist = supports_dmtp_shortlist(*plan.sequence.profile);
+        Weight full_head{};
+        std::vector<std::int32_t> shortlist_ids;
+        if (use_shortlist) {
+            full_head     = native_weight(model->weight(definition_->weights().mtp->head).view);
+            shortlist_ids = build_bilingual_dmtp_shortlist(
+                *definition_, dimension(plan.sequence.profile->public_tokens),
+                ops::kDmtpShortlistSize);
+        }
         model->set_dmtp(execution::DmtpWeights::load(
-            dmtp_path_, dimension(definition_->config().text.vocabulary), device));
+            dmtp_path_, dimension(definition_->config().text.vocabulary), device,
+            use_shortlist ? &full_head : nullptr, shortlist_ids,
+            dimension(plan.sequence.profile->public_tokens)));
+    }
     profile = plan.sequence.profile;
     return model;
 }

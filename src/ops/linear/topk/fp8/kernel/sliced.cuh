@@ -22,9 +22,9 @@ template <int Capacity, class Schedule, int kHidden>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_grouped_ksplit_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
-    const __nv_bfloat16* __restrict__ row_scales, std::int32_t valid_rows,
-    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, int columns,
-    LinearTopKPenalty penalty, std::int32_t column_offset) {
+    const __nv_bfloat16* __restrict__ row_scales, const std::int32_t* __restrict__ id_map,
+    std::int32_t valid_rows, std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups,
+    int columns, LinearTopKPenalty penalty, std::int32_t column_offset) {
     constexpr int kTileK     = Schedule::kTileKPerWarp;
     constexpr int kWarps     = Schedule::kKWarps;
     constexpr int kRows      = Schedule::kBlockRows;
@@ -216,21 +216,23 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_groupe
         }
         __syncthreads();
         grouped_ksplit_topk_consume<Capacity, kTileCols, kWarps>(
-            partial, topk, row_begin, valid_rows, columns, penalty, column_offset);
+            partial, topk, row_begin, valid_rows, columns, penalty, column_offset, id_map);
     }
 
     grouped_ksplit_topk_publish(topk, partial_keys, producer_groups, columns);
 }
 
 template <int kHidden, int Capacity>
-void launch_fp8_topk_sliced(const Tensor& hidden, const Weight& head, const Tensor*,
+void launch_fp8_topk_sliced(const Tensor& hidden, const Weight& head, const Tensor* id_map,
                             const LinearTopKWorkspace& workspace, cudaStream_t stream) {
-    using Schedule = Fp8A16SlicedKMmaSchedule<8, Capacity, 2>;
+    using Schedule                = Fp8A16SlicedKMmaSchedule<8, Capacity, 2>;
+    const std::int32_t valid_rows = id_map ? head.n : kLinearTopKFullValidRows;
+    const auto* map_ptr = id_map ? static_cast<const std::int32_t*>(id_map->data) : nullptr;
     fp8_grouped_ksplit_topk_kernel<Capacity, Schedule, kHidden>
         <<<workspace.producer_groups, Schedule::kThreads, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(hidden.data),
             static_cast<const std::uint8_t*>(head.qdata),
-            static_cast<const __nv_bfloat16*>(head.scales), kLinearTopKFullValidRows,
+            static_cast<const __nv_bfloat16*>(head.scales), map_ptr, valid_rows,
             static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
             hidden.ne[1], workspace.penalty, workspace.column_offset);
     CUDA_CHECK(cudaGetLastError());

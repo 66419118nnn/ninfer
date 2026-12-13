@@ -85,9 +85,22 @@ void dmtp_propose_t1(const Parameters& parameters, DmtpExecution exec, const Dmt
     auto scores16            = arena.alloc(DType::FP32, {kTopK, batch});
     {
         auto topk_scope = arena.scope();
-        ops::linear_topk(in.h_mtp, parameters.mtp->head.weight,
-                         dimension(parameters.profile->public_tokens), ids16, scores16, arena, cuda,
-                         ops::LinearTopKPenalty{in.sampling, 1});
+        const auto penalty = ops::LinearTopKPenalty{in.sampling, 1};
+        if (parameters.dmtp && parameters.dmtp->has_shortlist()) {
+            const auto& w = *parameters.dmtp;
+            ops::linear_topk(in.h_mtp, w.shortlist_head, w.shortlist_id_map, ids16, scores16, arena,
+                             cuda, penalty);
+            if (in.supp_ids.data && in.supp_counts.data) {
+                ops::dmtp_merge_supplement_fp8(in.h_mtp, parameters.mtp->head.weight.qdata,
+                                               parameters.mtp->head.weight.scales, in.supp_ids,
+                                               in.supp_counts, in.live_rows, in.sampling, 1, ids16,
+                                               scores16, cuda);
+            }
+        } else {
+            ops::linear_topk(in.h_mtp, parameters.mtp->head.weight,
+                             dimension(parameters.profile->public_tokens), ids16, scores16, arena,
+                             cuda, penalty);
+        }
     }
     ops::dmtp_t1_select(scores16, ids16, in.sampling, in.frontiers, in.live_rows,
                         in.early_exit_tau_dev, out.drafts, out.candidate_ids, out.proposal_q,
@@ -249,9 +262,21 @@ void dmtp_propose_tail(const Parameters& parameters, DmtpExecution exec, const D
             auto topk_scope = arena.scope();
             auto ids_flat   = tail_ids.view({kTopK, ops::kDmtpScored * batch});
             auto sc_flat    = tail_scores.view({kTopK, ops::kDmtpScored * batch});
-            ops::linear_topk(scored, parameters.mtp->head.weight,
-                             dimension(parameters.profile->public_tokens), ids_flat, sc_flat, arena,
-                             cuda, ops::LinearTopKPenalty{in.sampling, ops::kDmtpScored});
+            const auto penalty = ops::LinearTopKPenalty{in.sampling, ops::kDmtpScored};
+            if (w.has_shortlist()) {
+                ops::linear_topk(scored, w.shortlist_head, w.shortlist_id_map, ids_flat, sc_flat,
+                                 arena, cuda, penalty);
+                if (in.supp_ids.data && in.supp_counts.data) {
+                    ops::dmtp_merge_supplement_fp8(
+                        scored, parameters.mtp->head.weight.qdata,
+                        parameters.mtp->head.weight.scales, in.supp_ids, in.supp_counts,
+                        in.live_rows, in.sampling, ops::kDmtpScored, ids_flat, sc_flat, cuda);
+                }
+            } else {
+                ops::linear_topk(scored, parameters.mtp->head.weight,
+                                 dimension(parameters.profile->public_tokens), ids_flat, sc_flat,
+                                 arena, cuda, penalty);
+            }
         }
         ops::dmtp_apply_t1_penalty_delta(tail_ids, tail_scores, out.t1_ids, in.sampling,
                                          in.live_rows, cuda);
@@ -421,26 +446,31 @@ std::size_t dmtp_workspace_capacity(const ModelProfile& profile, std::int32_t ma
     return arena.peak_bytes();
 }
 
+std::size_t dmtp_context_workspace_bytes(std::int32_t max_cols) {
+    if (max_cols <= 0) return 0;
+    WorkspaceLayoutBuilder arena;
+    constexpr std::int32_t H = ops::kDmtpHidden;
+    auto scope               = arena.scope();
+    (void)arena.alloc(DType::BF16, {H, max_cols});
+    {
+        auto s1 = arena.scope();
+        (void)arena.alloc(DType::BF16, {H, max_cols});
+        scratch(arena, fp8_linear_ws(H, ops::kDmtpTaps * H, 1, max_cols));
+    }
+    {
+        auto s2 = arena.scope();
+        (void)arena.alloc(DType::BF16, {2 * ops::kDmtpKvDim, max_cols});
+        scratch(arena, fp8_linear_ws(2 * ops::kDmtpKvDim, H, 1, max_cols));
+    }
+    return arena.peak_bytes();
+}
+
 std::size_t dmtp_context_workspace_capacity(const ModelProfile& profile, const ExecutionShape& s) {
     WorkspaceLayoutBuilder arena;
     constexpr std::int32_t H = ops::kDmtpHidden;
     const auto max_cols = std::max<std::int32_t>(
         dimension(s.prefill_chunk), dimension(s.max_concurrency * (s.draft_tokens + 1)));
-    // Account for dmtp_append_context
-    {
-        auto scope = arena.scope();
-        (void)arena.alloc(DType::BF16, {H, max_cols});
-        {
-            auto s1 = arena.scope();
-            (void)arena.alloc(DType::BF16, {H, max_cols});
-            scratch(arena, fp8_linear_ws(H, ops::kDmtpTaps * H, 1, max_cols));
-        }
-        {
-            auto s2 = arena.scope();
-            (void)arena.alloc(DType::BF16, {2 * ops::kDmtpKvDim, max_cols});
-            scratch(arena, fp8_linear_ws(2 * ops::kDmtpKvDim, H, 1, max_cols));
-        }
-    }
+    const auto ctx_bytes = dmtp_context_workspace_bytes(max_cols);
     // Account for TextRun::finish full final_hc.mix during packed prefill
     {
         auto scope = arena.scope();
@@ -448,7 +478,7 @@ std::size_t dmtp_context_workspace_capacity(const ModelProfile& profile, const E
         scratch(arena, ops::hc_mix_workspace_capacity_bytes(profile.text.final_hc, 1,
                                                             dimension(s.prefill_chunk)));
     }
-    return arena.peak_bytes();
+    return std::max(ctx_bytes, arena.peak_bytes());
 }
 
 } // namespace ninfer::models::qwen4::execution

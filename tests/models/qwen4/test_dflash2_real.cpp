@@ -179,7 +179,7 @@ void run(const std::filesystem::path& path, std::string_view mode) {
     if (adaptive) {
         const auto& startup = engine.startup_report().speculative;
         require(startup && startup->calibrated &&
-                    startup->target_widths == std::vector<std::uint32_t>{1, 2, 4, 8},
+                    startup->target_widths == std::vector<std::uint32_t>{1, 2, 3, 4, 5, 6, 8},
                 "DFlash2 adaptive target widths were not calibrated");
         std::cout << "adaptive calibration anchors=" << startup->calibration_anchors << std::endl;
         packed_and_reuse(engine);

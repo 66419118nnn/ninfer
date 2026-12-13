@@ -72,6 +72,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
                  LinearTopKPenalty penalty) {
     const auto profile = detail::select_linear_topk_profile(head.qtype, head.n, head.k);
     if (profile == detail::LinearTopKProfile::Q4Mapped ||
+        profile == detail::LinearTopKProfile::Fp8Mapped2048 ||
         valid_rows != detail::kLinearTopKFullValidRows)
         throw std::invalid_argument("linear_topk: invalid full-head profile or valid_rows");
     execute(hidden, head, profile, nullptr, ids, scores, workspace, execution, penalty);
@@ -81,7 +82,8 @@ void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_
                  Tensor& ids, Tensor& scores, MemoryArena& workspace, CudaExecutionView execution,
                  LinearTopKPenalty penalty) {
     const auto profile = detail::select_linear_topk_profile(head.qtype, head.n, head.k);
-    if (profile != detail::LinearTopKProfile::Q4Mapped)
+    if (profile != detail::LinearTopKProfile::Q4Mapped &&
+        profile != detail::LinearTopKProfile::Fp8Mapped2048)
         throw std::invalid_argument("linear_topk: invalid mapped-head profile");
     execute(hidden, head, profile, &row_to_global_ids, ids, scores, workspace, execution, penalty);
 }

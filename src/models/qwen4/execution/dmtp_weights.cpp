@@ -374,15 +374,27 @@ LayoutPlan build_plan(DmtpWeights* w, std::int32_t vocab_size) {
 } // namespace
 
 std::size_t DmtpWeights::estimate_vram_bytes(const std::filesystem::path& dir,
-                                             std::int32_t vocab_size) {
+                                             std::int32_t vocab_size,
+                                             std::int32_t shortlist_rows) {
     validate_dmtp_config(dir);
     const auto plan = build_plan(nullptr, vocab_size);
-    return static_cast<std::size_t>(plan.fp8_bytes + plan.bf16_bytes);
+    std::uint64_t shortlist_bytes = 0;
+    if (shortlist_rows > 0) {
+        const std::uint64_t codes =
+            align_up(static_cast<std::uint64_t>(shortlist_rows) * ops::kDmtpHidden);
+        const std::uint64_t scales =
+            align_up(static_cast<std::uint64_t>(shortlist_rows) * sizeof(std::uint16_t));
+        const std::uint64_t ids =
+            align_up(static_cast<std::uint64_t>(shortlist_rows) * sizeof(std::int32_t));
+        shortlist_bytes = codes + scales + ids;
+    }
+    return static_cast<std::size_t>(plan.fp8_bytes + plan.bf16_bytes + shortlist_bytes);
 }
 
 std::shared_ptr<const DmtpWeights>
 DmtpWeights::load(const std::filesystem::path& dir, std::int32_t vocab_size,
-                  DeviceContext& device) {
+                  DeviceContext& device, const Weight* full_head,
+                  std::span<const std::int32_t> shortlist_ids, std::int32_t public_tokens) {
     validate_dmtp_config(dir);
     SafetensorsDir sf(dir);
     auto weights = std::make_shared<DmtpWeights>();
@@ -505,6 +517,40 @@ DmtpWeights::load(const std::filesystem::path& dir, std::int32_t vocab_size,
         kv.scale_nb[3]              = kv.scale_nb[1];
         L.ctx_kv.weight             = kv;
         L.ctx_kv.policy             = ops::LinearPolicy::AllowA8;
+    }
+    if (full_head && !shortlist_ids.empty() && full_head->qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        full_head->k == ops::kDmtpHidden &&
+        (shortlist_ids.size() == 32768 || shortlist_ids.size() == 49152 ||
+         shortlist_ids.size() == 65536)) {
+        const auto rows = static_cast<std::int32_t>(shortlist_ids.size());
+        const std::uint64_t codes_bytes =
+            align_up(static_cast<std::uint64_t>(rows) * ops::kDmtpHidden);
+        const std::uint64_t scales_bytes =
+            align_up(static_cast<std::uint64_t>(rows) * sizeof(std::uint16_t));
+        const std::uint64_t ids_bytes =
+            align_up(static_cast<std::uint64_t>(rows) * sizeof(std::int32_t));
+        weights->shortlist_storage =
+            DeviceBuffer(device.device(), codes_bytes + scales_bytes + ids_bytes);
+        auto* base        = static_cast<std::byte*>(weights->shortlist_storage.data());
+        void* dst_codes   = base;
+        void* dst_scales  = base + codes_bytes;
+        void* dst_id_map  = base + codes_bytes + scales_bytes;
+        CUDA_CHECK(cudaMemcpyAsync(dst_id_map, shortlist_ids.data(),
+                                   shortlist_ids.size() * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, device.stream()));
+        weights->shortlist_id_map = Tensor(dst_id_map, device.device(), DType::I32, {rows});
+        ops::dmtp_gather_fp8_rows(full_head->qdata, full_head->scales, full_head->k,
+                                  weights->shortlist_id_map, dst_codes, dst_scales,
+                                  device.execution_view());
+        device.synchronize();
+        weights->shortlist_head =
+            make_fp8_weight(device.device(), dst_codes, codes_bytes, codes_bytes + scales_bytes,
+                            rows, ops::kDmtpHidden);
+        const std::int32_t domain = public_tokens > 0 ? public_tokens : vocab_size;
+        weights->in_shortlist.assign(static_cast<std::size_t>(domain), 0);
+        for (const std::int32_t id : shortlist_ids) {
+            if (id >= 0 && id < domain) weights->in_shortlist[static_cast<std::size_t>(id)] = 1;
+        }
     }
     return weights;
 }

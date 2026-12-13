@@ -28,6 +28,8 @@ struct DmtpT1Inputs {
     Tensor live_rows;   // I32 [B]
     const ops::SamplingConfig* sampling = nullptr;
     const float* early_exit_tau_dev     = nullptr;
+    Tensor supp_ids;    // Optional I32 [512, B]
+    Tensor supp_counts; // Optional I32 [B]
 };
 
 struct DmtpOutputs {
@@ -47,6 +49,8 @@ struct DmtpTailInputs {
     Tensor live_rows;     // I32 [B]
     Tensor state_offsets; // I64 [B]
     const ops::SamplingConfig* sampling = nullptr;
+    Tensor supp_ids;    // Optional I32 [512, B]
+    Tensor supp_counts; // Optional I32 [B]
 };
 
 void dmtp_propose_t1(const Parameters&, DmtpExecution, const DmtpT1Inputs&, DmtpOutputs&,
@@ -72,6 +76,7 @@ void dmtp_append_context(const Parameters&, DmtpExecution, const Tensor& feature
                          const Tensor& state_offsets, CudaExecutionView);
 
 [[nodiscard]] std::size_t dmtp_workspace_capacity(const ModelProfile&, std::int32_t max_batch);
+[[nodiscard]] std::size_t dmtp_context_workspace_bytes(std::int32_t max_cols);
 [[nodiscard]] std::size_t dmtp_context_workspace_capacity(const ModelProfile&,
                                                           const ExecutionShape&);
 

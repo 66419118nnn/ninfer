@@ -133,6 +133,11 @@ void validate_topk_head(const Weight& head, LinearTopKProfile profile, const Ten
     case LinearTopKProfile::Fp8Full2048:
         (void)common::validate_fp8_weight(head, "linear_topk");
         break;
+    case LinearTopKProfile::Fp8Mapped2048:
+        (void)common::validate_fp8_weight(head, "linear_topk");
+        if (!id_map) throw std::invalid_argument("linear_topk: missing row_to_global_ids");
+        require_matrix(*id_map, DType::I32, head.n, 1, "row_to_global_ids", 4);
+        break;
     case LinearTopKProfile::Q4Mapped:
     case LinearTopKProfile::Q4Full2048:
         require_q4(head);

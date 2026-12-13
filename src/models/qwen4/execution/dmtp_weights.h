@@ -10,8 +10,11 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
+#include <vector>
 
 namespace ninfer::models::qwen4::execution {
 
@@ -64,21 +67,35 @@ struct DmtpWeights {
     DmtpConditionerParameters conditioner;
     DmtpSelectorParameters selector;
 
+    // Optional 64K bilingual FP8 draft shortlist gathered from the full output_head on GPU.
+    Weight shortlist_head{};
+    Tensor shortlist_id_map;             // I32 [N_short]
+    std::vector<std::uint8_t> in_shortlist; // host bitmap [public_tokens]
+
     DeviceBuffer fp8_storage;
     DeviceBuffer bf16_storage;
+    DeviceBuffer shortlist_storage;
+
+    [[nodiscard]] bool has_shortlist() const noexcept {
+        return shortlist_head.qdata != nullptr && shortlist_id_map.data != nullptr &&
+               shortlist_head.n > 0;
+    }
 
     [[nodiscard]] std::size_t device_bytes() const noexcept {
-        return fp8_storage.size() + bf16_storage.size();
+        return fp8_storage.size() + bf16_storage.size() + shortlist_storage.size();
     }
 
     // Validate config.json and return exact device VRAM bytes needed for DMTP weights.
     [[nodiscard]] static std::size_t estimate_vram_bytes(const std::filesystem::path& dir,
-                                                         std::int32_t vocab_size);
+                                                         std::int32_t vocab_size,
+                                                         std::int32_t shortlist_rows = 0);
 
     // Load BF16 safetensors from `dir`, quantize linear matrices to FP8_E4M3FN_ROW_BF16 on GPU,
-    // and return immutable device weights.
+    // optionally gather a bilingual FP8 shortlist from `full_head`, and return immutable weights.
     [[nodiscard]] static std::shared_ptr<const DmtpWeights>
-    load(const std::filesystem::path& dir, std::int32_t vocab_size, DeviceContext& device);
+    load(const std::filesystem::path& dir, std::int32_t vocab_size, DeviceContext& device,
+         const Weight* full_head = nullptr, std::span<const std::int32_t> shortlist_ids = {},
+         std::int32_t public_tokens = 0);
 };
 
 } // namespace ninfer::models::qwen4::execution

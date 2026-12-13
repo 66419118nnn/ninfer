@@ -57,9 +57,10 @@ template <int kHidden, int TileColumns, int kBlockK>
 __global__
 __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_linear_topk_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ weight_codes,
-    const __nv_bfloat16* __restrict__ row_scales, std::int32_t valid_rows, std::int32_t first_row,
-    std::uint64_t* __restrict__ partial_keys, std::int32_t producer_groups, std::int32_t columns,
-    LinearTopKPenalty penalty, std::int32_t column_offset) {
+    const __nv_bfloat16* __restrict__ row_scales, const std::int32_t* __restrict__ id_map,
+    std::int32_t valid_rows, std::int32_t first_row, std::uint64_t* __restrict__ partial_keys,
+    std::int32_t producer_groups, std::int32_t columns, LinearTopKPenalty penalty,
+    std::int32_t column_offset) {
     constexpr int kKTiles       = kHidden / kBlockK;
     constexpr int kBlockRows    = 64;
     constexpr int kSortItems    = 2;
@@ -243,7 +244,7 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_l
             const int local_row = reducer_lane * 2 + item;
             const int row       = row_begin + local_row;
             if (row < valid_rows) {
-                const int global_id  = first_row + row;
+                const int global_id  = id_map ? id_map[row] : (first_row + row);
                 const float adjusted = topk_apply_penalty(
                     reusable.reduction.scores[column][local_row], global_id,
                     column_offset + column_begin + column, penalty);
@@ -271,9 +272,11 @@ __launch_bounds__(MmaSchedule<TileColumns, kBlockK>::kThreads, 2) void fp8_mma_l
 }
 
 template <int kHidden, int TileColumns, int kBlockK>
-void launch_fp8_topk_mma(const Tensor& hidden, const Weight& head, const Tensor*,
+void launch_fp8_topk_mma(const Tensor& hidden, const Weight& head, const Tensor* id_map,
                          const LinearTopKWorkspace& workspace, cudaStream_t stream) {
-    const int valid_rows = std::clamp(kLinearTopKFullValidRows - workspace.row_begin, 0, head.n);
+    const int valid_rows =
+        id_map ? head.n : std::clamp(kLinearTopKFullValidRows - workspace.row_begin, 0, head.n);
+    const auto* map_ptr = id_map ? static_cast<const std::int32_t*>(id_map->data) : nullptr;
     constexpr int shared_bytes = sizeof(Fp8MmaReusableStorage<TileColumns, kBlockK>);
     if constexpr (shared_bytes > 48 * 1024) {
         CUDA_CHECK(cudaFuncSetAttribute(fp8_mma_linear_topk_kernel<kHidden, TileColumns, kBlockK>,
@@ -286,9 +289,9 @@ void launch_fp8_topk_mma(const Tensor& hidden, const Weight& head, const Tensor*
         <<<grid, MmaSchedule<TileColumns, kBlockK>::kThreads, shared_bytes, stream>>>(
             static_cast<const __nv_bfloat16*>(hidden.data),
             static_cast<const std::uint8_t*>(head.qdata),
-            static_cast<const __nv_bfloat16*>(head.scales), valid_rows, workspace.row_begin,
-            static_cast<std::uint64_t*>(workspace.partial_keys.data), workspace.producer_groups,
-            hidden.ne[1], workspace.penalty, workspace.column_offset);
+            static_cast<const __nv_bfloat16*>(head.scales), map_ptr, valid_rows,
+            workspace.row_begin, static_cast<std::uint64_t*>(workspace.partial_keys.data),
+            workspace.producer_groups, hidden.ne[1], workspace.penalty, workspace.column_offset);
     CUDA_CHECK(cudaGetLastError());
 }
 

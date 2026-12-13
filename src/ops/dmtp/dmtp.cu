@@ -5,8 +5,10 @@
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/reduce.cuh"
+#include "ops/common/quant/fp8.cuh"
 #include "ops/sampling/kernels/random.cuh"
 
+#include <cub/warp/warp_merge_sort.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -1588,6 +1590,173 @@ void dmtp_merge_proposals(const Tensor& drafts_tail, const Tensor& cand_ids_tail
         static_cast<const float*>(confidences_tail.data), draft_stride,
         static_cast<std::int32_t*>(drafts.data), static_cast<std::int32_t*>(candidate_ids.data),
         static_cast<float*>(proposal_q.data), static_cast<float*>(confidences.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+__global__ void dmtp_gather_fp8_rows_kernel(const std::uint8_t* __restrict__ src_codes,
+                                            const std::uint16_t* __restrict__ src_scales,
+                                            std::int32_t k,
+                                            const std::int32_t* __restrict__ row_ids,
+                                            std::int32_t dst_rows,
+                                            std::uint8_t* __restrict__ dst_codes,
+                                            std::uint16_t* __restrict__ dst_scales) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int vecs = k / 16;
+    for (int out_row = static_cast<int>(blockIdx.x); out_row < dst_rows;
+         out_row += static_cast<int>(gridDim.x)) {
+        const std::int32_t src_row = row_ids[out_row];
+        const auto* src_v = reinterpret_cast<const uint4*>(
+            src_codes + static_cast<std::size_t>(src_row) * static_cast<std::size_t>(k));
+        auto* dst_v = reinterpret_cast<uint4*>(
+            dst_codes + static_cast<std::size_t>(out_row) * static_cast<std::size_t>(k));
+        for (int v = tid; v < vecs; v += static_cast<int>(blockDim.x)) dst_v[v] = src_v[v];
+        if (tid == 0) dst_scales[out_row] = src_scales[src_row];
+    }
+}
+
+using DmtpSuppMergeSort = cub::WarpMergeSort<std::uint64_t, 1, 32>;
+
+__global__ void dmtp_merge_supplement_fp8_kernel(
+    const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ full_codes,
+    const __nv_bfloat16* __restrict__ full_scales, const std::int32_t* __restrict__ supp_ids,
+    const std::int32_t* __restrict__ supp_counts, const std::int32_t* __restrict__ live_rows,
+    const SamplingConfig* __restrict__ configs, std::int32_t steps_per_row,
+    std::int32_t* __restrict__ cand_ids, float* __restrict__ cand_scores) {
+    const int col = static_cast<int>(blockIdx.x);
+    const int b   = col / steps_per_row;
+    if (live_rows && !live_rows[b]) return;
+    int count = supp_counts[b];
+    if (count <= 0) return;
+    if (count > kDmtpMaxSupplement) count = kDmtpMaxSupplement;
+
+    __shared__ __align__(16) __nv_bfloat16 s_x[kDmtpHidden];
+    __shared__ __align__(16) std::uint64_t s_supp_keys[kDmtpMaxSupplement];
+    __shared__ typename DmtpSuppMergeSort::TempStorage s_sort;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // Load hidden[:, col] (2048 BF16 = 4096 bytes = 256 x uint4) into shared memory.
+    if (tid < kDmtpHidden / 8) {
+        reinterpret_cast<uint4*>(s_x)[tid] = reinterpret_cast<const uint4*>(
+            hidden + static_cast<std::size_t>(col) * kDmtpHidden)[tid];
+    }
+    __syncthreads();
+
+    const std::int32_t* row_supp = supp_ids + static_cast<std::size_t>(b) * kDmtpMaxSupplement;
+    constexpr int kWarps         = 16; // 512 threads
+
+    for (int idx = warp; idx < count; idx += kWarps) {
+        const std::int32_t tok = row_supp[idx];
+        const std::uint8_t* w_row =
+            full_codes + static_cast<std::size_t>(tok) * static_cast<std::size_t>(kDmtpHidden);
+        float acc = 0.0f;
+        // 2048 elements across 32 lanes = 64 elements/lane = 4 x 16B FP8 chunks.
+#pragma unroll
+        for (int chunk = 0; chunk < 4; ++chunk) {
+            const int base = (chunk * 32 + lane) * 16;
+            const uint4 wv = *reinterpret_cast<const uint4*>(w_row + base);
+            const uint4 x0 = *reinterpret_cast<const uint4*>(s_x + base);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(s_x + base + 8);
+            const std::uint32_t wwords[4] = {wv.x, wv.y, wv.z, wv.w};
+            const std::uint32_t xwords[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const std::uint32_t w32 = wwords[u];
+                const unsigned b0       = common::fp8_e4m3x2_to_bf16x2_bits(w32 & 0xffffu);
+                const unsigned b1       = common::fp8_e4m3x2_to_bf16x2_bits(w32 >> 16);
+                const __nv_bfloat162 wf0 = *reinterpret_cast<const __nv_bfloat162*>(&b0);
+                const __nv_bfloat162 wf1 = *reinterpret_cast<const __nv_bfloat162*>(&b1);
+                const __nv_bfloat162 xf0 =
+                    *reinterpret_cast<const __nv_bfloat162*>(&xwords[2 * u]);
+                const __nv_bfloat162 xf1 =
+                    *reinterpret_cast<const __nv_bfloat162*>(&xwords[2 * u + 1]);
+                const float2 wf0f = __bfloat1622float2(wf0);
+                const float2 wf1f = __bfloat1622float2(wf1);
+                const float2 xf0f = __bfloat1622float2(xf0);
+                const float2 xf1f = __bfloat1622float2(xf1);
+                acc = fmaf(wf0f.x, xf0f.x, acc);
+                acc = fmaf(wf0f.y, xf0f.y, acc);
+                acc = fmaf(wf1f.x, xf1f.x, acc);
+                acc = fmaf(wf1f.y, xf1f.y, acc);
+            }
+        }
+        acc = common::warp_reduce_sum(acc);
+        if (lane == 0) {
+            float score = acc * __bfloat162float(full_scales[tok]);
+            if (configs != nullptr) {
+                const auto& cfg = configs[b];
+                if (cfg.token_counts != nullptr && tok >= 0) {
+                    const int tc = cfg.token_counts[tok];
+                    if (tc > 0) {
+                        score -= cfg.presence_penalty;
+                        score -= cfg.frequency_penalty * static_cast<float>(tc);
+                    }
+                }
+            }
+            s_supp_keys[idx] = common::score_id_order_key(score, tok);
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const std::size_t out_off = static_cast<std::size_t>(col) * kCandidates;
+        std::uint64_t key[1]      = {0};
+        if (lane < kCandidates) {
+            key[0] = common::score_id_order_key(cand_scores[out_off + lane],
+                                                cand_ids[out_off + lane]);
+        }
+        for (int base = 0; base < count; base += kCandidates) {
+            if (lane >= kCandidates) {
+                const int idx = base + (lane - kCandidates);
+                key[0]        = idx < count ? s_supp_keys[idx] : 0ull;
+            }
+            DmtpSuppMergeSort(s_sort).Sort(key, common::ScoreIdOrderGreater{});
+        }
+        if (lane < kCandidates) {
+            cand_scores[out_off + lane] = common::score_from_order_key(key[0]);
+            cand_ids[out_off + lane]    = common::id_from_order_key(key[0]);
+        }
+    }
+}
+
+} // namespace
+
+void dmtp_gather_fp8_rows(const void* src_codes, const void* src_scales, std::int32_t k,
+                          const Tensor& row_ids, void* dst_codes, void* dst_scales,
+                          CudaExecutionView execution) {
+    const std::int32_t n = row_ids.ne[0];
+    if (n <= 0) return;
+    if ((k & 15) != 0) throw std::invalid_argument("dmtp_gather_fp8_rows: k must be multiple of 16");
+    const unsigned blocks = static_cast<unsigned>(n < 65536 ? n : 65536);
+    dmtp_gather_fp8_rows_kernel<<<blocks, 128, 0, execution.stream()>>>(
+        static_cast<const std::uint8_t*>(src_codes), static_cast<const std::uint16_t*>(src_scales),
+        k, static_cast<const std::int32_t*>(row_ids.data), n, static_cast<std::uint8_t*>(dst_codes),
+        static_cast<std::uint16_t*>(dst_scales));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void dmtp_merge_supplement_fp8(const Tensor& hidden, const void* full_codes,
+                               const void* full_scales, const Tensor& supp_ids,
+                               const Tensor& supp_counts, const Tensor& live_rows,
+                               const SamplingConfig* configs, std::int32_t steps_per_row,
+                               Tensor& candidate_ids, Tensor& candidate_scores,
+                               CudaExecutionView execution) {
+    const std::int32_t columns = hidden.ne[1];
+    if (columns <= 0 || steps_per_row <= 0) return;
+    dmtp_merge_supplement_fp8_kernel<<<static_cast<unsigned>(columns), 512, 0,
+                                       execution.stream()>>>(
+        static_cast<const __nv_bfloat16*>(hidden.data),
+        static_cast<const std::uint8_t*>(full_codes),
+        static_cast<const __nv_bfloat16*>(full_scales),
+        static_cast<const std::int32_t*>(supp_ids.data),
+        static_cast<const std::int32_t*>(supp_counts.data),
+        live_rows.data ? static_cast<const std::int32_t*>(live_rows.data) : nullptr, configs,
+        steps_per_row, static_cast<std::int32_t*>(candidate_ids.data),
+        static_cast<float*>(candidate_scores.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

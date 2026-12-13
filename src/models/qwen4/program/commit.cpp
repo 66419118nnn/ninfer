@@ -81,8 +81,31 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
     const auto sample       = packed_tensor(io.pending_sample, {hidden, width, batch});
     const auto conditioning = packed_tensor(*io.pending_conditioning, {channels, width, batch});
     auto aligned            = packed_tensor(mtp.alignment_conditioning, {channels, k, batch});
-    if (width > 1) fold_main(width, batch, main, accepted);
-    if (parameters.dmtp) append_dmtp_context(main, accepted);
+    const bool overlap_aux  = !parallel && (width > 1 || parameters.dmtp);
+    auto commit_ws_scope    = resources.workspace.scope();
+    bool ran_fold = false, ran_dmtp = false;
+    if (overlap_aux) {
+        commit_fork.record(cuda.stream());
+        if (width > 1) {
+            commit_fork.wait(commit_fold_cuda.stream());
+            fold_main(width, batch, main, accepted, commit_fold_cuda);
+            commit_fold_done.record(commit_fold_cuda.stream());
+            ran_fold = true;
+        }
+        if (parameters.dmtp) {
+            const auto dmtp_ws_bytes = execution::dmtp_context_workspace_bytes(width * batch);
+            MemoryArena dmtp_arena(resources.workspace.alloc_bytes(dmtp_ws_bytes));
+            commit_fork.wait(commit_dmtp_cuda.stream());
+            execution::dmtp_append_context(parameters, {dmtp_arena, *resources.states},
+                                           draft_features(main), main.positions, accepted,
+                                           main.destination_offsets, commit_dmtp_cuda);
+            commit_dmtp_done.record(commit_dmtp_cuda.stream());
+            ran_dmtp = true;
+        }
+    } else {
+        if (width > 1) fold_main(width, batch, main, accepted);
+        if (parameters.dmtp) append_dmtp_context(main, accepted);
+    }
     const auto tail       = mtp_working_tail(0, batch);
     const auto key_width  = dimension(parameters.profile->config.text.qsa.index_key_width());
     const auto tail_width = dimension(parameters.profile->config.text.qsa.compression - 1);
@@ -96,13 +119,13 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
                                    accepted,
                                    row(mtp.skip_first),
                                    {}},
-                                      {aligned, history.ids, history.positions, history.valid_columns,
+                                  {aligned, history.ids, history.positions, history.valid_columns,
                                    history.rope_positions.view({k, 3, batch})},
-                                      cuda);
+                                  cuda);
 
         execution::mtp_history(parameters.profile->config.text, parameters.profile->local.qsa,
-                                   *parameters.mtp, {aligned, TokenPartition(k * batch)}, history, tail,
-                                   tail, resources.mtp->layer(0), {}, resources.workspace, cuda);
+                               *parameters.mtp, {aligned, TokenPartition(k * batch)}, history, tail,
+                               tail, resources.mtp->layer(0), {}, resources.workspace, cuda);
     };
     if (record_repair)
         record_repair(repair);
@@ -127,21 +150,28 @@ void RankProgramImpl::execute_mtp_commit(std::int32_t batch, std::int32_t width,
         ops::StateColumnScatter{coordinates, active, destination.first_rope}};
     ops::scatter_state_fields(fields, cuda);
     update_decode_counts(width, batch, record_counts, count_tokens);
+    if (ran_fold) commit_fold_done.wait(cuda.stream());
+    if (ran_dmtp) commit_dmtp_done.wait(cuda.stream());
+}
+
+void RankProgramImpl::fold_main(int width, int batch, const execution::BatchView& main,
+                                const Tensor& accepted, CudaExecutionView exec) {
+    const auto records = resources.main_records(width, batch);
+    resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets, accepted,
+                                         exec);
+    ops::qsa_tail_extract(
+        resources.states->main_tail(main.source_offsets),
+        {records.keys, records.coordinates, main.base_positions, main.valid_columns}, accepted,
+        resources.states->main_tail(main.destination_offsets), main.live_rows, exec);
+    if (records.ple.data)
+        ops::ple_state_extract(
+            resources.states->ple(main.source_offsets), {records.ple, main.valid_columns}, accepted,
+            resources.states->ple(main.destination_offsets), main.live_rows, exec);
 }
 
 void RankProgramImpl::fold_main(int width, int batch, const execution::BatchView& main,
                                 const Tensor& accepted) {
-    const auto records = resources.main_records(width, batch);
-    resources.replay(width).fold.execute(main.source_offsets, main.destination_offsets, accepted,
-                                         cuda);
-    ops::qsa_tail_extract(
-        resources.states->main_tail(main.source_offsets),
-        {records.keys, records.coordinates, main.base_positions, main.valid_columns}, accepted,
-        resources.states->main_tail(main.destination_offsets), main.live_rows, cuda);
-    if (records.ple.data)
-        ops::ple_state_extract(
-            resources.states->ple(main.source_offsets), {records.ple, main.valid_columns}, accepted,
-            resources.states->ple(main.destination_offsets), main.live_rows, cuda);
+    fold_main(width, batch, main, accepted, cuda);
 }
 
 void RankProgramImpl::update_decode_counts(int width, int batch,
@@ -205,13 +235,22 @@ void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tok
     const auto accepted      = row(io.batch.accepted_columns);
     auto main                = resources.main_batch(width, batch, shape.max_context);
     main.destination_offsets = row(io.commit_destination_offsets);
-    if (width > 1) fold_main(width, batch, main, accepted);
+    const bool overlap_fold  = !parallel && width > 1;
+    if (overlap_fold) {
+        commit_fork.record(cuda.stream());
+        commit_fork.wait(commit_fold_cuda.stream());
+        fold_main(width, batch, main, accepted, commit_fold_cuda);
+        commit_fold_done.record(commit_fold_cuda.stream());
+    } else if (width > 1) {
+        fold_main(width, batch, main, accepted);
+    }
     append_dflash_context(main, accepted, {0, static_cast<std::uint32_t>(width)});
     const auto sample = packed_tensor(
         io.pending_sample, {dimension(parameters.profile->config.text.hidden), width, batch});
     ops::scatter_batch_columns(sample, row(io.dflash->last_columns),
                                resources.states->sample_hidden(main.destination_offsets), cuda);
     update_decode_counts(width, batch, record_counts, count_tokens);
+    if (overlap_fold) commit_fold_done.wait(cuda.stream());
 }
 
 } // namespace ninfer::models::qwen4::detail

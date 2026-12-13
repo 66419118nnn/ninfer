@@ -57,8 +57,9 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
                  CudaExecutionView execution, LinearTopKPenalty penalty = {});
 
 /**
- * Mapped-head form: use every row of a registered Q4_G64_FP16 head and map its local row
- * through contiguous I32 row_to_global_ids [N]. The caller supplies distinct ids in [0,248077).
+ * Mapped-head form: use every row of a registered mapped head (Q4_G64_FP16 [131072,5120] or
+ * FP8_E4M3FN_ROW_BF16 [32768|49152|65536,2048]) and map its local row through contiguous I32
+ * row_to_global_ids [N]. The caller supplies distinct ids in [0,248077).
  * Global ids determine both output ids and tie-breaking; all other requirements are as above.
  */
 void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_global_ids,

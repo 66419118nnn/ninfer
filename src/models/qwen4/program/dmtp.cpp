@@ -50,13 +50,15 @@ void RankProgramImpl::dmtp_propose_t1(int batch, int steps, std::uint32_t visibl
         parameters, {resources.workspace, *resources.states},
         {sample, row(io.decode.base_positions), row(io.decode.live_rows),
          static_cast<const ops::SamplingConfig*>(device_tensor(*io.sampling).data),
-         static_cast<const float*>(device_tensor(dm.early_exit_tau).data)},
+         static_cast<const float*>(device_tensor(dm.early_exit_tau).data),
+         packed_tensor(dm.supp_ids, {ops::kDmtpMaxSupplement, batch}), row(dm.supp_counts)},
         out, cuda, cond_handle);
 }
 
 void RankProgramImpl::dmtp_propose_tail(int batch, int steps) {
     const auto& io    = resources.buffers();
     const auto& frame = *io.mtp;
+    const auto& dm    = *io.dmtp;
     const auto hidden = dimension(parameters.profile->config.text.hidden);
     auto sample       = packed_tensor(frame.sample, {hidden, batch});
     const auto row    = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
@@ -65,7 +67,8 @@ void RankProgramImpl::dmtp_propose_tail(int batch, int steps) {
         parameters, {resources.workspace, *resources.states},
         {sample, row(io.anchors), row(io.decode.base_positions), row(io.decode.live_rows),
          row(io.decode.source_offsets),
-         static_cast<const ops::SamplingConfig*>(device_tensor(*io.sampling).data)},
+         static_cast<const ops::SamplingConfig*>(device_tensor(*io.sampling).data),
+         packed_tensor(dm.supp_ids, {ops::kDmtpMaxSupplement, batch}), row(dm.supp_counts)},
         out, cuda);
 }
 
@@ -104,6 +107,23 @@ void RankProgramImpl::prepare_dmtp() {
 
     *static_cast<float*>(host_tensor(io.dmtp->early_exit_tau).data) =
         (narrow && f.graph_route) ? shape.dmtp_early_exit_tau : 0.0f;
+    {
+        auto* supp_counts = static_cast<std::int32_t*>(host_tensor(io.dmtp->supp_counts).data);
+        auto* supp_ids    = static_cast<std::int32_t*>(host_tensor(io.dmtp->supp_ids).data);
+        for (int b = 0; b < batch; ++b) supp_counts[b] = 0;
+        if (parameters.dmtp && parameters.dmtp->has_shortlist()) {
+            for (std::size_t b = 0; b < f.rows.size(); ++b) {
+                auto& resident = binding(f.rows[b].member.residency);
+                record_dmtp_supplement(resident, f.rows[b].ids);
+                const auto count = static_cast<std::int32_t>(resident.dmtp_supp_ids.size());
+                supp_counts[b]   = count;
+                if (count > 0) {
+                    std::copy_n(resident.dmtp_supp_ids.data(), count,
+                                supp_ids + b * ops::kDmtpMaxSupplement);
+                }
+            }
+        }
+    }
 
     const auto drafts = draft_proposals(batch, steps);
     if (narrow) {
@@ -248,8 +268,31 @@ void RankProgramImpl::resume_narrowed_dmtp() {
     prepare_main();
 }
 
+void RankProgramImpl::record_dmtp_supplement(ResidentBinding& resident,
+                                             std::span<const TokenId> tokens) {
+    if (!parameters.dmtp || !parameters.dmtp->has_shortlist()) return;
+    const auto& in_short = parameters.dmtp->in_shortlist;
+    const auto domain    = in_short.size();
+    for (const TokenId tok : tokens) {
+        if (tok < 0 || static_cast<std::size_t>(tok) >= domain) continue;
+        if (in_short[static_cast<std::size_t>(tok)]) continue;
+        if (!resident.dmtp_supp_set.insert(tok).second) continue;
+        if (static_cast<std::int32_t>(resident.dmtp_supp_ids.size()) < ops::kDmtpMaxSupplement) {
+            resident.dmtp_supp_ids.push_back(tok);
+        } else {
+            const TokenId evicted = resident.dmtp_supp_ids[resident.dmtp_supp_cursor];
+            resident.dmtp_supp_set.erase(evicted);
+            resident.dmtp_supp_ids[resident.dmtp_supp_cursor] = tok;
+            resident.dmtp_supp_cursor =
+                (resident.dmtp_supp_cursor + 1U) % static_cast<std::uint32_t>(ops::kDmtpMaxSupplement);
+        }
+    }
+}
+
 void RankProgramImpl::append_dmtp_context(const execution::BatchView& call, const Tensor& counts) {
-    auto features = draft_features(call);
+    auto features = compute && compute->sequence && compute->features.data
+                        ? compute->features.view({compute->features.ne[0], call.tokens, call.batch})
+                        : draft_features(call);
     execution::dmtp_append_context(parameters, {resources.workspace, *resources.states}, features,
                                    call.positions, counts, call.destination_offsets, cuda);
 }

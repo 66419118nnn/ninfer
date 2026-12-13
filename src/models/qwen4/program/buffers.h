@@ -52,6 +52,7 @@ struct DFlashBufferLayout {
 
 struct DmtpBufferLayout {
     TensorRegion early_exit_tau;
+    TensorRegion supp_counts, supp_ids;
     TensorRegion features;
     TensorRegion candidate_ids, proposal_q;
     TensorRegion t1_ids, t1_frontiers, tail_ran;
@@ -73,7 +74,7 @@ struct BufferLayout {
     TensorRegion prefill_sample;
     std::optional<TensorRegion> prefill_conditioning;
     std::optional<PackedInputLayout> packed_main, packed_history;
-    std::optional<TensorRegion> prefill_sampled_hidden, prefill_aligned;
+    std::optional<TensorRegion> prefill_sampled_hidden;
     TensorRegion pending_sample;
     std::optional<TensorRegion> pending_conditioning;
     QsaRecordLayout main_qsa;

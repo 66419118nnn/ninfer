@@ -220,6 +220,10 @@ void RankProgramImpl::prepare_packed_prefill() {
         return;
     const auto layout = packed_input_view(*resources.buffers().packed_main, dimension(f.tokens),
                                           dimension(packed.segments.size()));
+    if (parameters.dmtp && parameters.dmtp->has_shortlist()) {
+        for (const auto member : packed.segments)
+            record_dmtp_supplement(binding(f.rows[member].member.residency), f.rows[member].ids);
+    }
     f.batch = prepare_packed_inputs(layout, packed.segments, f.tokens, false, packed.ragged);
     ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr, &layout, &packed.ragged);
     prepare_main();
@@ -256,6 +260,10 @@ void RankProgramImpl::prepare_forward() {
                             f.sequence ? 1 : f.physical.rows))
         return;
     prepare_main_inputs(f.rows, f.tokens);
+    if (parameters.dmtp && parameters.dmtp->has_shortlist()) {
+        for (const auto& row : f.rows)
+            record_dmtp_supplement(binding(row.member.residency), row.ids);
+    }
     if (!f.sequence && !f.graph_route) install_decode(f.physical.rows);
     if (!f.graph_route || f.sequence) ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr);
     prepare_main();
@@ -308,10 +316,15 @@ void RankProgramImpl::prepare_main() {
             }
         }
     }
-    f.features = draft_features(f.batch);
+    if (!(f.sequence && parameters.dmtp)) f.features = draft_features(f.batch);
     if (f.sequence) {
         if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation))
             f.visual = prepare_vision(forward->visual, f.rows.front().main_frontier, f.tokens);
+        if (parameters.dmtp) {
+            f.prefill_features_scope.emplace(resources.workspace.scope());
+            f.features =
+                resources.workspace.alloc(DType::BF16, {ops::kDmtpTaps * hidden, t, batch});
+        }
         prefill_timer.start();
         f.timer_started = true;
     }
@@ -464,6 +477,7 @@ void RankProgramImpl::after_main() {
                          f.batch.live_rows, cuda);
         }
     }
+    f.prefill_features_scope.reset();
     if (f.timer_started) prefill_timer.record_stop();
     if (f.target_replay.decision || (source && source->sample == SampleKind::None)) {
         gpu_timer.record_result();

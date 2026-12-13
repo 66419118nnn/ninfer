@@ -10,19 +10,22 @@ namespace ninfer::ops::detail {
 #if NINFER_TARGET_SPARK
 namespace {
 struct GemvTopKOutput : TopKHeadOutput {
+    int rows;
     __device__ void store(int row, int token, float score) const {
         publish(row / kLinearTopKDirectRows, token, row % kLinearTopKDirectRows,
-                key(score, row, kLinearTopKFullRows, token));
+                key(score, row, rows, token));
     }
 };
 
-void launch_gemv(const Tensor& x, const Weight& w, const Tensor*,
+void launch_gemv(const Tensor& x, const Weight& w, const Tensor* id_map,
                  const LinearTopKWorkspace& scratch, cudaStream_t stream) {
     using S =
         Fp8ScheduleInstance<Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Streaming, 2, 2>, 2048>;
-    const GemvTopKOutput out{{static_cast<std::uint64_t*>(scratch.partial_keys.data), nullptr,
-                              scratch.producer_groups, 0, kLinearTopKFullValidRows,
-                              scratch.penalty, scratch.column_offset}};
+    const GemvTopKOutput out{
+        {static_cast<std::uint64_t*>(scratch.partial_keys.data),
+         id_map ? static_cast<const int*>(id_map->data) : nullptr, scratch.producer_groups, 0,
+         id_map ? w.n : kLinearTopKFullValidRows, scratch.penalty, scratch.column_offset},
+        w.n};
     launch_fp8_a16_gemv<S>(fp8_a16_operands(x, w), out, LinearIdentityEpilogue{}, stream);
 }
 } // namespace

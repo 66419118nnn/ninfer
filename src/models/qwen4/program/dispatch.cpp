@@ -240,6 +240,8 @@ void RankProgramImpl::finish_result() {
             row.tokens.assign(ids + stride * b, ids + stride * b + count);
             row.accepted_drafts = count - 1;
             row.dead_positions  = f.dead_positions[b];
+            if (parameters.dmtp && parameters.dmtp->has_shortlist())
+                record_dmtp_supplement(binding(f.rows[b].member.residency), row.tokens);
         }
         if (auto ns = collect_vision_timing(binding(f.rows[b].member.residency)))
             f.gpu.add_vision(*ns);
@@ -250,6 +252,8 @@ void RankProgramImpl::finish_result() {
             auto& row          = result.rows[members[i]];
             row.tokens         = {ids[i]};
             row.dead_positions = f.dead_positions[members[i]];
+            if (parameters.dmtp && parameters.dmtp->has_shortlist())
+                record_dmtp_supplement(binding(f.rows[members[i]].member.residency), row.tokens);
         }
     }
     if (f.timer_started)
@@ -408,6 +412,8 @@ void RankProgramImpl::drain() {
     }
     if (resources.experts) attempt([&] { resources.experts->cancel(); });
     attempt([&] { ple_driver.drain(); });
+    attempt([&] { CUDA_CHECK(cudaStreamSynchronize(commit_fold_stream.stream())); });
+    attempt([&] { CUDA_CHECK(cudaStreamSynchronize(commit_dmtp_stream.stream())); });
     attempt([&] { resources.synchronize(); });
     compute.reset();
     context.reset();

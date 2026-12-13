@@ -25,8 +25,11 @@ void check_table(context::TableRow row, std::uint32_t pool, const QsaCache& cach
 RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan plan,
                                  DeviceContext& d, const StartupObserver& observer,
                                  ParallelBinding binding)
-    : parameters(p), device(d), cuda(d.execution_view()),
-      resources(p, std::move(plan), d, observer), ple_driver(p, resources, d), draft_copied(d),
+    : parameters(p), device(d), cuda(d.execution_view()), commit_fold_stream(d),
+      commit_dmtp_stream(d), commit_fold_cuda(d.execution_view(commit_fold_stream.stream())),
+      commit_dmtp_cuda(d.execution_view(commit_dmtp_stream.stream())), commit_fork(d),
+      commit_fold_done(d), commit_dmtp_done(d), resources(p, std::move(plan), d, observer),
+      ple_driver(p, resources, d), draft_copied(d),
       draft_output(resources.plan.pinned_draft_bytes),
       narrow_confidences(resources.plan.pinned_narrow_confidence_bytes),
       dmtp_tail_ran(resources.plan.pinned_dmtp_tail_bytes),

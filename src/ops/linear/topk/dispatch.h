@@ -6,7 +6,14 @@
 
 namespace ninfer::ops::detail {
 
-enum class LinearTopKProfile { Q8Full, Fp8Full, Q4Mapped, Fp8Full2048, Q4Full2048 };
+enum class LinearTopKProfile {
+    Q8Full,
+    Fp8Full,
+    Q4Mapped,
+    Fp8Full2048,
+    Fp8Mapped2048,
+    Q4Full2048,
+};
 using LinearTopKProducer = void (*)(const Tensor&, const Weight&, const Tensor*,
                                     const LinearTopKWorkspace&, cudaStream_t);
 

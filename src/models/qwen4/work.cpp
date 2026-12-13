@@ -13,7 +13,7 @@ namespace ninfer::models::qwen4 {
 std::vector<std::uint32_t> narrow_dflash_widths(std::uint32_t draft_tokens) {
     std::vector<std::uint32_t> widths;
     const auto full = draft_tokens + 1;
-    for (const std::uint32_t candidate : {2U, 4U, 8U})
+    for (const std::uint32_t candidate : {2U, 3U, 4U, 5U, 6U, 8U})
         if (candidate < full) widths.push_back(candidate);
     widths.push_back(full);
     return widths;

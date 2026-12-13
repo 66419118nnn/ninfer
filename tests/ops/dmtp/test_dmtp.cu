@@ -1,8 +1,11 @@
+#include "core/arena.h"
 #include "core/buffer.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/tensor.h"
+#include "core/weight.h"
 #include "ninfer/ops/dmtp.h"
+#include "ninfer/ops/linear_topk.h"
 #include "ninfer/ops/sampling.h"
 
 #include <cuda_bf16.h>
@@ -812,6 +815,204 @@ void check_attention_mode(DeviceContext& device, bool is_fp8, std::int32_t capac
     require(cos_sim > 0.9999, "dmtp_attention MMA vs ref cosine similarity too low");
 }
 
+// ---------------------------------------------------------------------------
+// 6. 64K FP8 shortlist gather + Fp8Mapped2048 linear_topk + 512-token supplement merge
+void test_shortlist_and_supplement(DeviceContext& device) {
+    constexpr std::int32_t kFullN  = 248320;
+    constexpr std::int32_t kShortN = kDmtpShortlistSize;
+    constexpr std::int32_t kK      = kDmtpHidden;
+    constexpr std::int32_t kVocab  = 248077;
+
+    std::vector<std::uint8_t> h_codes(static_cast<std::size_t>(kFullN) * kK);
+    std::vector<std::uint16_t> h_scales(kFullN);
+    const std::uint8_t zero_fp8 = static_cast<std::uint8_t>(__nv_fp8_e4m3(0.0f).__x);
+    const std::uint8_t one_fp8  = static_cast<std::uint8_t>(__nv_fp8_e4m3(1.0f).__x);
+    const std::uint8_t half_fp8 = static_cast<std::uint8_t>(__nv_fp8_e4m3(0.5f).__x);
+    std::fill(h_codes.begin(), h_codes.end(), zero_fp8);
+    for (std::int32_t r = 0; r < kFullN; ++r) {
+        h_scales[r] = f32_to_bf16_bits(0.5f + 0.001f * static_cast<float>(r & 255));
+        // Put small baseline noise in columns 0..7 so tie-breaking is well-defined.
+        const std::uint8_t v =
+            static_cast<std::uint8_t>(__nv_fp8_e4m3(0.25f * rand_f(static_cast<std::uint32_t>(r), 1.0f)).__x);
+        h_codes[static_cast<std::size_t>(r) * kK + (r & 7)] = v;
+    }
+
+    // Build a 65536-entry shortlist (first 32768 + 98304..131071)
+    std::vector<std::int32_t> h_id_map(kShortN);
+    for (std::int32_t i = 0; i < 32768; ++i) h_id_map[i] = i;
+    for (std::int32_t i = 0; i < 32768; ++i) h_id_map[32768 + i] = 98304 + i;
+
+    // Plant strong signals on both shortlist IDs and out-of-shortlist supplement IDs.
+    const std::vector<std::int32_t> hot_short{17, 1024, 99000, 120000};
+    const std::vector<std::int32_t> hot_supp_b0{40001, 150003, 210007};
+    const std::vector<std::int32_t> hot_supp_b1{45009, 180011, 230019};
+    auto plant = [&](std::int32_t row, float scale, std::uint8_t code) {
+        h_scales[row] = f32_to_bf16_bits(scale);
+        std::fill_n(h_codes.data() + static_cast<std::size_t>(row) * kK, 64, code);
+    };
+    plant(17, 2.0f, one_fp8);
+    plant(1024, 1.8f, one_fp8);
+    plant(99000, 1.6f, one_fp8);
+    plant(120000, 1.4f, half_fp8);
+    plant(40001, 2.5f, one_fp8);   // beats everything for b=0 before penalty!
+    plant(150003, 1.9f, one_fp8);  // #2 for b=0
+    plant(210007, 1.7f, one_fp8);  // #4 for b=0
+    plant(45009, 2.4f, one_fp8);   // #1 for b=1
+    plant(180011, 1.5f, one_fp8);  // top-16 for b=1
+    plant(230019, 1.95f, one_fp8); // #2 for b=1
+
+    const std::size_t full_code_bytes  = static_cast<std::size_t>(kFullN) * kK;
+    const std::size_t full_scale_bytes = static_cast<std::size_t>(kFullN) * 2;
+    DeviceBuffer d_full_codes(device.device(), full_code_bytes);
+    DeviceBuffer d_full_scales(device.device(), full_scale_bytes);
+    d_full_codes.copy_from_host(h_codes.data(), full_code_bytes);
+    d_full_scales.copy_from_host(h_scales.data(), full_scale_bytes);
+
+    DeviceBuffer d_id_map(device.device(), static_cast<std::size_t>(kShortN) * 4);
+    d_id_map.copy_from_host(h_id_map.data(), static_cast<std::size_t>(kShortN) * 4);
+    Tensor t_id_map = make_tensor(device.device(), d_id_map.data(), DType::I32, {kShortN});
+
+    const std::size_t short_code_bytes  = static_cast<std::size_t>(kShortN) * kK;
+    const std::size_t short_scale_off   = (short_code_bytes + 255) & ~std::size_t(255);
+    const std::size_t short_scale_bytes = static_cast<std::size_t>(kShortN) * 2;
+    const std::size_t short_total_bytes = short_scale_off + short_scale_bytes;
+    DeviceBuffer d_short_buf(device.device(), short_total_bytes);
+    void* short_codes_ptr  = d_short_buf.data();
+    void* short_scales_ptr = static_cast<std::byte*>(d_short_buf.data()) + short_scale_off;
+    dmtp_gather_fp8_rows(d_full_codes.data(), d_full_scales.data(), kK, t_id_map,
+                         short_codes_ptr, short_scales_ptr, device.execution_view());
+    device.synchronize();
+
+    Weight w_short{};
+    w_short.device          = device.device();
+    w_short.payload         = short_codes_ptr;
+    w_short.payload_bytes   = short_total_bytes;
+    w_short.qtype           = QType::FP8_E4M3FN_ROW_BF16;
+    w_short.group_size      = kK;
+    w_short.shape[0]        = kShortN;
+    w_short.shape[1]        = kK;
+    w_short.padded_shape[0] = kShortN;
+    w_short.padded_shape[1] = kK;
+    w_short.ndim            = 2;
+    w_short.qdata           = short_codes_ptr;
+    w_short.scales          = short_scales_ptr;
+    w_short.n               = kShortN;
+    w_short.k               = kK;
+    w_short.group           = kK;
+    w_short.layout          = QuantLayout::RowScale;
+    w_short.scale_dtype     = DType::BF16;
+    w_short.scale_ne[0]     = kShortN;
+    w_short.scale_nb[0]     = 2;
+    w_short.scale_nb[1]     = static_cast<std::int64_t>(kShortN) * 2;
+    w_short.scale_nb[2]     = w_short.scale_nb[1];
+    w_short.scale_nb[3]     = w_short.scale_nb[1];
+
+    // Test both sliced path (B=2, steps=6 -> 12 cols) and MMA path (B=6, steps=6 -> 36 cols)
+    for (const int B : {2, 6}) {
+        const int steps = 6;
+        const int cols  = B * steps;
+        std::vector<std::uint16_t> h_x(static_cast<std::size_t>(cols) * kK,
+                                       f32_to_bf16_bits(0.0f));
+        for (int c = 0; c < cols; ++c) {
+            const float amp = 0.05f + 0.01f * static_cast<float>(c % 5);
+            for (int j = 0; j < 64; ++j)
+                h_x[static_cast<std::size_t>(c) * kK + j] = f32_to_bf16_bits(amp);
+        }
+        DeviceBuffer d_x(device.device(), h_x.size() * 2);
+        d_x.copy_from_host(h_x.data(), h_x.size() * 2);
+        Tensor t_x = make_tensor(device.device(), d_x.data(), DType::BF16, {kK, cols});
+
+        // Token counts for penalty test: penalize 40001 heavily on b=0 so 17 overtakes it!
+        std::vector<std::int32_t> h_tc(static_cast<std::size_t>(B) * kVocab, 0);
+        h_tc[40001] = 4; // b=0: penalty = 1.5 + 4 * 0.5 = 3.5 -> drops below 17!
+        DeviceBuffer d_tc(device.device(), h_tc.size() * 4);
+        d_tc.copy_from_host(h_tc.data(), h_tc.size() * 4);
+
+        std::vector<SamplingConfig> h_cfg(B);
+        for (int b = 0; b < B; ++b) {
+            h_cfg[b].presence_penalty  = 1.5f;
+            h_cfg[b].frequency_penalty = 0.5f;
+            h_cfg[b].token_counts =
+                static_cast<const int*>(d_tc.data()) + static_cast<std::size_t>(b) * kVocab;
+        }
+        DeviceBuffer d_cfg(device.device(), h_cfg.size() * sizeof(SamplingConfig));
+        d_cfg.copy_from_host(h_cfg.data(), h_cfg.size() * sizeof(SamplingConfig));
+
+        std::vector<std::int32_t> h_supp_ids(static_cast<std::size_t>(B) * kDmtpMaxSupplement, 0);
+        std::vector<std::int32_t> h_supp_cnt(B, 0);
+        std::vector<std::int32_t> h_live(B, 1);
+        for (int b = 0; b < B; ++b) {
+            const auto& src = (b & 1) == 0 ? hot_supp_b0 : hot_supp_b1;
+            h_supp_cnt[b]   = static_cast<std::int32_t>(src.size());
+            std::copy(src.begin(), src.end(),
+                      h_supp_ids.data() + static_cast<std::size_t>(b) * kDmtpMaxSupplement);
+        }
+        DeviceBuffer d_sids(device.device(), h_supp_ids.size() * 4),
+            d_scnt(device.device(), h_supp_cnt.size() * 4),
+            d_live(device.device(), h_live.size() * 4);
+        d_sids.copy_from_host(h_supp_ids.data(), h_supp_ids.size() * 4);
+        d_scnt.copy_from_host(h_supp_cnt.data(), h_supp_cnt.size() * 4);
+        d_live.copy_from_host(h_live.data(), h_live.size() * 4);
+
+        const std::size_t ws_bytes =
+            linear_topk_workspace_capacity_bytes(QType::FP8_E4M3FN_ROW_BF16, kShortN, kK, cols, cols);
+        DeviceBuffer d_ws(device.device(), std::max<std::size_t>(ws_bytes, 4096));
+        MemoryArena arena(d_ws.span());
+
+        DeviceBuffer d_ids(device.device(), static_cast<std::size_t>(cols) * 16 * 4);
+        DeviceBuffer d_scores(device.device(), static_cast<std::size_t>(cols) * 16 * 4);
+        Tensor t_ids    = make_tensor(device.device(), d_ids.data(), DType::I32, {16, cols});
+        Tensor t_scores = make_tensor(device.device(), d_scores.data(), DType::FP32, {16, cols});
+        Tensor t_sids =
+            make_tensor(device.device(), d_sids.data(), DType::I32, {kDmtpMaxSupplement, B});
+        Tensor t_scnt = make_tensor(device.device(), d_scnt.data(), DType::I32, {B});
+        Tensor t_live = make_tensor(device.device(), d_live.data(), DType::I32, {B});
+
+        const auto* cfg_ptr = static_cast<const SamplingConfig*>(d_cfg.data());
+        linear_topk(t_x, w_short, t_id_map, t_ids, t_scores, arena, device.execution_view(),
+                    LinearTopKPenalty{cfg_ptr, steps});
+        dmtp_merge_supplement_fp8(t_x, d_full_codes.data(), d_full_scales.data(), t_sids, t_scnt,
+                                  t_live, cfg_ptr, steps, t_ids, t_scores,
+                                  device.execution_view());
+        device.synchronize();
+
+        std::vector<std::int32_t> got_ids(static_cast<std::size_t>(cols) * 16);
+        std::vector<float> got_scores(static_cast<std::size_t>(cols) * 16);
+        d_ids.copy_to_host(got_ids.data(), got_ids.size() * 4);
+        d_scores.copy_to_host(got_scores.data(), got_scores.size() * 4);
+
+        // Verify top-4 ordering for b=0 (col=0) and b=1 (col=steps):
+        // b=0 amp=0.05: dot(64*0.05)=3.2; 17 -> 6.4, 150003 -> 6.08, 1024 -> 5.76, 210007 -> 5.44,
+        // 99000 -> 5.12, 40001 -> 8.0 - 3.5 = 4.5!
+        require(got_ids[0] == 17, "shortlist+supp b=0 rank 0 expected 17, got " +
+                                      std::to_string(got_ids[0]));
+        require(got_ids[1] == 150003, "shortlist+supp b=0 rank 1 expected 150003, got " +
+                                          std::to_string(got_ids[1]));
+        require(got_ids[2] == 1024, "shortlist+supp b=0 rank 2 expected 1024, got " +
+                                        std::to_string(got_ids[2]));
+        require(got_ids[3] == 210007, "shortlist+supp b=0 rank 3 expected 210007, got " +
+                                          std::to_string(got_ids[3]));
+        require(got_ids[4] == 99000, "shortlist+supp b=0 rank 4 expected 99000, got " +
+                                         std::to_string(got_ids[4]));
+        require(got_ids[5] == 40001, "shortlist+supp b=0 rank 5 expected penalized 40001, got " +
+                                         std::to_string(got_ids[5]));
+        require(std::abs(got_scores[5] - 4.5f) < 0.05f,
+                "shortlist+supp penalized score mismatch: " + std::to_string(got_scores[5]));
+
+        // b=1 (col=steps): 45009 (2.4) > 17 (2.0) > 230019 (1.95) > 1024 (1.8)
+        const int off1 = steps * 16;
+        require(got_ids[off1 + 0] == 45009, "shortlist+supp b=1 rank 0 expected 45009, got " +
+                                                std::to_string(got_ids[off1 + 0]));
+        require(got_ids[off1 + 1] == 17, "shortlist+supp b=1 rank 1 expected 17, got " +
+                                             std::to_string(got_ids[off1 + 1]));
+        require(got_ids[off1 + 2] == 230019, "shortlist+supp b=1 rank 2 expected 230019, got " +
+                                                 std::to_string(got_ids[off1 + 2]));
+        require(got_ids[off1 + 3] == 1024, "shortlist+supp b=1 rank 3 expected 1024, got " +
+                                               std::to_string(got_ids[off1 + 3]));
+    }
+    std::cout << "[PASS] test_shortlist_and_supplement (64K FP8 + 512 supplement + penalties)\n";
+}
+
 } // namespace
 
 int main() {
@@ -836,6 +1037,7 @@ int main() {
                              dmtp_attention_splits(false, 3), {37, 2055, 2500}, {1, 0, 1});
         check_attention_mode(device, /*is_fp8=*/true, kDmtpFullSlots,
                              dmtp_attention_splits(true, 2), {129, 16500}, {1, 1});
+        test_shortlist_and_supplement(device);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "ninfer_dmtp_test failed: " << e.what() << "\n";

@@ -18,6 +18,10 @@ LinearTopKProfile select_linear_topk_profile(QType qtype, std::int32_t head_rows
         if (qtype == QType::FP8_E4M3FN_ROW_BF16) return LinearTopKProfile::Fp8Full2048;
         if (qtype == QType::Q4_G64_FP16) return LinearTopKProfile::Q4Full2048;
     }
+    if (input_rows == 2048 && qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        (head_rows == 32768 || head_rows == 49152 || head_rows == 65536)) {
+        return LinearTopKProfile::Fp8Mapped2048;
+    }
     throw std::invalid_argument("linear_topk: unsupported head profile");
 }
 
@@ -54,6 +58,7 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
         if (columns > 128) return select_topk_q4_n131072_k5120_large();
         return select_topk_q4_n131072_k5120_mma(columns);
     case LinearTopKProfile::Fp8Full2048:
+    case LinearTopKProfile::Fp8Mapped2048:
         if (columns <= 24) return select_topk_fp8_n248320_k2048_sliced(columns);
 #if NINFER_TARGET_SPARK
         // For one or two token tiles the unwindowed producer avoids per-window merges.

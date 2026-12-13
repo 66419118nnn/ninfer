@@ -124,7 +124,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     if (c.dmtp) {
         auto& dm          = out.dmtp.emplace();
         dm.early_exit_tau = tensor(DType::FP32, {1}, "DMTP early-exit tau");
-        last_ingress      = dm.early_exit_tau;
+        dm.supp_counts    = rows();
+        dm.supp_ids =
+            tensor(DType::I32, {ops::kDmtpMaxSupplement, batch}, "DMTP supplement IDs");
+        last_ingress = dm.supp_ids;
     }
     out.ingress = {
         out.anchors.region.offset,
@@ -196,10 +199,6 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         out.packed_main = packed(device_ple);
         if (c.mtp) out.packed_history = packed(false);
         out.prefill_sampled_hidden = tensor(DType::BF16, {hidden, batch}, "prefill sampled hidden");
-        if (c.mtp)
-            out.prefill_aligned =
-                tensor(DType::BF16, {channels, sequence.local_capacity(dimension(chunk))},
-                       "packed MTP conditioning");
     }
     if (out.speculative) {
         auto& spec      = *out.speculative;
@@ -226,8 +225,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     }
     if (out.dmtp) {
         auto& dm         = *out.dmtp;
-        dm.features      = tensor(DType::BF16, {ops::kDmtpTaps * hidden, positions},
-                                  "DMTP target features");
+        dm.features      = tensor(DType::BF16, {ops::kDmtpTaps * hidden, width * batch},
+                                  "DMTP decode features");
         dm.candidate_ids = tensor(DType::I32, {16, width - 1, batch}, "DMTP candidate IDs");
         dm.proposal_q    = tensor(DType::FP32, {16, width - 1, batch}, "DMTP proposal probabilities");
         dm.t1_ids        = tensor(DType::I32, {batch}, "DMTP T1 IDs");
@@ -392,7 +391,11 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
             if (!step) draft.ids = out.anchors;
         }
     }
-    if (out.dmtp) out.dmtp->early_exit_tau = plane(DType::FP32, {1});
+    if (out.dmtp) {
+        out.dmtp->early_exit_tau = plane(DType::FP32, {1});
+        out.dmtp->supp_counts    = row();
+        out.dmtp->supp_ids       = plane(DType::I32, {ops::kDmtpMaxSupplement, n});
+    }
     out.ingress = {backing.ingress.offset, layout.end() - backing.ingress.offset, 256};
     out.commit_destination_offsets = plane(DType::I64, {n});
     const auto commit_begin        = out.commit_destination_offsets.region.offset;

@@ -105,12 +105,44 @@ execution::WorkspacePlan runtime_workspace(const execution::ModelProfile& profil
         workspace.general_bytes = std::max({workspace.general_bytes, proposal, context});
         workspace.bytes         = std::max(workspace.bytes, workspace.general_bytes);
     }
+    if (profile.mtp) {
+        const auto channels = dimension(profile.config.text.residual_width());
+        const auto sequence = execution::sequence_parallel_policy(profile.local.size);
+        const std::size_t aligned_bytes =
+            ((static_cast<std::size_t>(channels) *
+                  static_cast<std::size_t>(sequence.local_capacity(dimension(o.prefill_chunk))) *
+                  sizeof(std::uint16_t) +
+              255U) &
+             ~std::size_t(255));
+        workspace.general_bytes =
+            std::max(workspace.general_bytes, aligned_bytes + workspace.history);
+        workspace.bytes = std::max(workspace.bytes, workspace.general_bytes);
+    }
     if (profile.config.dmtp) {
         const auto proposal =
             execution::dmtp_workspace_capacity(profile, dimension(shape.max_concurrency));
-        const auto context = execution::dmtp_context_workspace_capacity(profile, shape);
-        workspace.general_bytes = std::max({workspace.general_bytes, proposal, context});
-        workspace.bytes         = std::max(workspace.bytes, workspace.general_bytes);
+        const auto context     = execution::dmtp_context_workspace_capacity(profile, shape);
+        const auto commit_dmtp = execution::dmtp_context_workspace_bytes(
+            dimension(shape.max_concurrency * (shape.draft_tokens + 1)));
+        const std::size_t prefill_features_bytes =
+            ((static_cast<std::size_t>(ops::kDmtpTaps) * ops::kDmtpHidden *
+                  static_cast<std::size_t>(o.prefill_chunk) * sizeof(std::uint16_t) +
+              255U) &
+             ~std::size_t(255));
+        const auto channels = dimension(profile.config.text.residual_width());
+        const auto sequence = execution::sequence_parallel_policy(profile.local.size);
+        const std::size_t aligned_bytes =
+            ((static_cast<std::size_t>(channels) *
+                  static_cast<std::size_t>(sequence.local_capacity(dimension(o.prefill_chunk))) *
+                  sizeof(std::uint16_t) +
+              255U) &
+             ~std::size_t(255));
+        const std::size_t prefill_with_features =
+            prefill_features_bytes +
+            std::max({workspace.prefill, aligned_bytes + workspace.history, context});
+        workspace.general_bytes = std::max({workspace.general_bytes, proposal, context,
+                                            commit_dmtp + workspace.history, prefill_with_features});
+        workspace.bytes = std::max(workspace.bytes, workspace.general_bytes);
     }
     return workspace;
 }

@@ -32,6 +32,8 @@ inline constexpr std::int32_t kDmtpSwaSplits   = 64;
 inline constexpr std::int32_t kDmtpFullSplits  = 170;
 inline constexpr std::int32_t kDmtpSplitStride = kDmtpHeadDim + 4;
 inline constexpr float kDmtpMlpClip            = 1000.0f;
+inline constexpr std::int32_t kDmtpShortlistSize = 65536;
+inline constexpr std::int32_t kDmtpMaxSupplement = 512;
 
 // Per-layer view into sequence-indexed StateImage DMTP ring buffers.
 // Sequence b's storage starts at `base + state_offsets[b]`.
@@ -161,5 +163,22 @@ void dmtp_merge_proposals(const Tensor& drafts_tail, const Tensor& cand_ids_tail
                           const Tensor& proposal_q_tail, const Tensor& confidences_tail,
                           Tensor& drafts, Tensor& candidate_ids, Tensor& proposal_q,
                           Tensor& confidences, CudaExecutionView execution);
+
+// Gather selected FP8_E4M3FN_ROW_BF16 rows (codes [N_src, K] + BF16 scales [N_src]) on GPU into
+// contiguous shortlist storage [N_dst, K] + [N_dst] using I32 row_ids [N_dst].
+void dmtp_gather_fp8_rows(const void* src_codes, const void* src_scales, std::int32_t k,
+                          const Tensor& row_ids, void* dst_codes, void* dst_scales,
+                          CudaExecutionView execution);
+
+// Score each live request's per-sequence dynamic supplement (<= 512 out-of-shortlist token IDs)
+// against the full FP8_E4M3FN_ROW_BF16 head [N_full, 2048], apply committed-token penalties,
+// and merge into the existing top-16 candidate_ids [16, C] / candidate_scores [16, C].
+// C = steps_per_row * B. Zero workspace, fixed grid (CUDA-graph safe).
+void dmtp_merge_supplement_fp8(const Tensor& hidden, const void* full_codes,
+                               const void* full_scales, const Tensor& supp_ids,
+                               const Tensor& supp_counts, const Tensor& live_rows,
+                               const SamplingConfig* configs, std::int32_t steps_per_row,
+                               Tensor& candidate_ids, Tensor& candidate_scores,
+                               CudaExecutionView execution);
 
 } // namespace ninfer::ops

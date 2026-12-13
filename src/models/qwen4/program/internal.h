@@ -16,11 +16,15 @@
 #include "ninfer/ops/sampling.h"
 
 #include <deque>
+#include <unordered_set>
 
 namespace ninfer::models::qwen4::detail {
 
 struct ResidentBinding {
     runtime::ExecutionMember member;
+    std::vector<TokenId> dmtp_supp_ids;
+    std::unordered_set<TokenId> dmtp_supp_set;
+    std::uint32_t dmtp_supp_cursor = 0;
 };
 
 struct MtpInputRow {
@@ -67,6 +71,7 @@ struct ComputeFrame {
     std::vector<WorkRow> narrowed_ple_rows;
     bool bypassed_speculative = false;
     std::optional<PackedPrefill> packed;
+    std::optional<MemoryArena::Scope> prefill_features_scope;
     std::unique_ptr<execution::TextRun> run;
     models::TargetGraphBody* graph = nullptr;
     std::optional<speculative::RoundRoute> graph_route;
@@ -124,6 +129,7 @@ public:
     void narrow_dflash_target();
     void resume_narrowed_dflash();
     void prepare_dmtp();
+    void record_dmtp_supplement(ResidentBinding&, std::span<const TokenId>);
     void narrow_dmtp_target();
     void resume_narrowed_dmtp();
     [[nodiscard]] execution::DmtpOutputs dmtp_outputs(int batch, int steps);
@@ -151,6 +157,8 @@ public:
     void commit_dflash(const Commit&);
     void execute_dflash_commit(int batch, int width, bool count_tokens,
                                const SectionRecorder& count_record = {});
+    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted,
+                   CudaExecutionView);
     void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted);
     void update_decode_counts(int width, int batch, const SectionRecorder&, bool count_tokens);
     void prepare_main();
@@ -215,6 +223,9 @@ public:
     const execution::Parameters& parameters;
     DeviceContext& device;
     CudaExecutionView cuda;
+    CudaStream commit_fold_stream, commit_dmtp_stream;
+    CudaExecutionView commit_fold_cuda, commit_dmtp_cuda;
+    CudaCompletionEvent commit_fork, commit_fold_done, commit_dmtp_done;
     std::optional<ParallelExecution> parallel;
     Resources resources;
     PleDriver ple_driver;
