@@ -154,6 +154,48 @@ ContentPart parse_image(const Json& block) {
     bad_request("transformations.oversized_image must be 'downsize' or 'error'", "messages");
 }
 
+ninfer::product::media_acquire::Source parse_video_source(const Json& block) {
+    if (!block.contains("source") || !block.at("source").is_object()) {
+        bad_request("video block must contain a source object", "messages");
+    }
+    const Json& source     = block.at("source");
+    const std::string type = require_string(source, "type", "messages", "video source");
+    ninfer::product::media_acquire::Source result;
+    if (type == "base64") {
+        result.media_type = require_string(source, "media_type", "messages", "base64 video source");
+        const std::string data = require_string(source, "data", "messages", "base64 video source");
+        if (data.empty()) { bad_request("base64 video data must not be empty", "messages"); }
+        result.kind  = ninfer::product::media_acquire::SourceKind::Data;
+        result.value = "data:" + result.media_type + ";base64," + data;
+        return result;
+    }
+    if (type == "url") {
+        result.value = require_string(source, "url", "messages", "URL video source");
+        if (!result.value.starts_with("http://") && !result.value.starts_with("https://")) {
+            bad_request("video URL must use HTTP(S)", "messages");
+        }
+        result.kind = ninfer::product::media_acquire::SourceKind::Url;
+        return result;
+    }
+    if (type == "file") {
+        bad_request("video file sources require an Anthropic Files API, which NInfer does not "
+                    "provide",
+                    "messages", "files_not_supported");
+    }
+    bad_request("unsupported video source type: " + type, "messages");
+}
+
+ContentPart parse_video(const Json& block) {
+    ContentPart result;
+    result.kind     = ContentKind::Video;
+    result.type_raw = "video";
+    result.source   = parse_video_source(block);
+    if (const auto ttl = cache_boundary(block, "messages")) {
+        result.cache_boundary_after = explicit_cache_boundary(*ttl);
+    }
+    return result;
+}
+
 ContentPart text_part(std::string value,
                       std::optional<CacheBoundary::Ttl> boundary = std::nullopt) {
     ContentPart part;
@@ -288,6 +330,8 @@ std::vector<ParsedUserBlock> parse_user_blocks(const Json& content) {
                                           cache_boundary(block, "messages")));
         } else if (type == "image") {
             result.emplace_back(parse_image(block));
+        } else if (type == "video") {
+            result.emplace_back(parse_video(block));
         } else if (type == "tool_result") {
             result.emplace_back(parse_tool_result(block));
         } else if (type == "document") {
