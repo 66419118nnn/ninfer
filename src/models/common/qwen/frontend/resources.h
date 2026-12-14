@@ -15,7 +15,7 @@ inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
 inline constexpr std::uint32_t kMinimumMediaSpanTokens = 3;
 // Aggregate prompt capacity and one-item execution capacity are intentionally distinct. Multiple
 // media items are retained by one prepared prompt but pass through the Vision tower sequentially.
-inline constexpr std::uint64_t kMaximumPromptVisionTokens = 32'768;
+inline constexpr std::uint64_t kMaximumPromptVisionTokens = 65'536;
 inline constexpr std::uint64_t kMaximumPromptVisionRawPatches =
     kMaximumPromptVisionTokens * kRawPatchesPerVisionToken;
 inline constexpr std::uint64_t kMaximumVisionItemTokens = 16'384;
@@ -32,9 +32,9 @@ struct ProcessorOptions {
     // bounds concurrently decoded media.
     std::size_t max_encoded_media_bytes    = kMaximumPromptMediaBytes;
     std::uint64_t max_decoded_pixels       = 64ULL * 1024ULL * 1024ULL;
-    std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
+    std::uint64_t max_decoded_video_pixels = 512ULL * 1024ULL * 1024ULL;
     int max_video_source_frames            = 100'000;
-    double max_video_duration_seconds      = 600.0;
+    double max_video_duration_seconds      = 900.0;
     std::uint64_t max_raw_patches          = kMaximumPromptVisionRawPatches;
     std::uint64_t max_vision_tokens        = kMaximumPromptVisionTokens;
     double video_fps                       = 2.0;
